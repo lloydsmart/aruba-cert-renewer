@@ -101,9 +101,11 @@ application.
 
 The reviewed SSH dependency pair is Paramiko 5.0.0 with Netmiko 4.8.0.
 Paramiko 5 removes GSSAPI and RSA/SHA-1 support; the application does not enable
-a legacy fallback. Local synthetic SSH tests cover password and no-auth
-connections with strict host-key verification. Live verification on the
-supported Aruba firmware is still required before deploying this upgrade.
+a legacy fallback. For RSA user authentication, Paramiko selects RSA/SHA-512
+when the switch omits `server-sig-algs`. It can also negotiate RSA/SHA-256 when
+advertised. Local synthetic SSH tests exercise these connections with strict
+host-key verification. Live verification on the supported Aruba firmware remains
+an operational check.
 
 Some legacy ArubaOS-S WC.16.11 firmware emits RSA/SHA-1 PKCS#10 CSR
 self-signatures. SHA-1 is accepted only inside CSR proof-of-possession
@@ -512,6 +514,11 @@ username = "cert-renewer"
 password_file = "/run/secrets/aruba_example_switch_password"
 ```
 
+For key-only switches, replace `password_file` with
+`private_key_file = "/run/secrets/aruba_example_switch_key"` and replace the
+password mount with the commented read-only key mount in `compose.example.yaml`.
+For an encrypted key, also configure and mount `private_key_passphrase_file`.
+
 All bind-mounted source files needed at runtime must be readable by container
 UID `10001`, including `config.toml`, the dedicated `known_hosts` file, the
 public CA certificate, and credential or secret files. The preferred
@@ -523,8 +530,8 @@ chmod 0440 secrets/opnsense_api_key
 ```
 
 Alternatively, use owner `10001:10001` and mode `0400`. Apply the same pattern
-to the OPNsense key and secret and each Aruba password file. Keep configuration,
-trust, and secret mounts read-only. The lifecycle directory is the only writable
+to the OPNsense credentials and each Aruba password, SSH private key and
+passphrase file. Keep configuration, trust, and secret mounts read-only. The lifecycle directory is the only writable
 bind mount in the Compose example.
 
 The Compose file is an example, not the final network deployment. A production
@@ -596,10 +603,10 @@ and does not need to be repeated in `additional_sans`. Optional
 Duplicate identities are removed without performing DNS resolution. The former
 `fqdn` field has been removed and is rejected with a migration error.
 
-The optional `username` and `password_file` fields select credentials for that
-switch. Literal `password` values are forbidden in TOML. Relative password-file
-paths are resolved relative to `config.toml`; absolute paths such as
-`/run/secrets/...` support container secret mounts.
+Each switch can specify a `username` and either `password_file` or
+`private_key_file`. Relative credential paths resolve against the directory
+containing `config.toml`. Absolute paths support read-only container mounts.
+Store passwords, private keys and passphrases outside TOML.
 
 `verification.ca_file` is a PEM bundle containing one or more public CA
 certificates trusted to issue switch HTTPS certificates. It is required by
@@ -621,9 +628,9 @@ This is an application resource limit, not an inventory or protocol limit.
 ### Security-Sensitive Local Files
 
 The application applies one fail-closed metadata policy to `config.toml`,
-`ssh.known_hosts_file`, `verification.ca_file`, every
-`switches.password_file`, and both OPNsense `*_FILE` credential sources. Each
-path must name a regular file whose owner UID is either root or the process's
+`ssh.known_hosts_file`, `verification.ca_file`, the Aruba password, SSH key
+and passphrase files, and both OPNsense `*_FILE` credential sources. Each path
+must name a regular file whose owner UID is either root or the process's
 effective UID. Group-write and world-write permission bits are forbidden;
 owner-write and harmless read bits are allowed. The configured final path
 component must not be a symbolic link.
@@ -704,16 +711,32 @@ host-key acceptance mode.
 
 Aruba SSH credentials are resolved independently for every switch. A configured
 `switches.username` takes precedence over `ARUBA_SSH_USERNAME`, followed by an
-interactive prompt. A configured `switches.password_file` takes precedence over
-`ARUBA_SSH_PASSWORD`, followed by a non-echoing interactive prompt. The
+interactive prompt. For password login, a configured `switches.password_file`
+takes precedence over `ARUBA_SSH_PASSWORD`, followed by a non-echoing prompt. The
 prompts apply only to the default human mode; JSON mode reports a per-switch
-configuration failure when either credential is unavailable. The environment
+configuration failure when a required credential is unavailable. The environment
 variables therefore remain convenient global fallbacks:
 
 ```text
 ARUBA_SSH_USERNAME
 ARUBA_SSH_PASSWORD
 ```
+
+Setting `switches.private_key_file` selects key-only authentication for every
+SSH session to that switch. Supply a single RSA private key (at least 2048 bits,
+including RSA 3072) in OpenSSH or PEM format, at most 64 KiB. For an encrypted
+key, `switches.private_key_passphrase_file` supplies the local decryption
+passphrase as one non-empty UTF-8 line (at most 16 KiB, optional LF or CRLF).
+An unreadable key, incorrect passphrase, or rejected key fails that switch.
+Key mode ignores `ARUBA_SSH_PASSWORD` and skips password prompts, SSH agents
+and automatic key discovery.
+
+The switch must grant the configured SSH user and public key direct manager
+access (the `#` prompt). Netmiko requires manager privilege to disable paging
+even for certificate inspection. A key login at the operator `>` prompt fails
+during setup without issuing `enable` or supplying an enable password.
+The SSH client key authenticates the renewer. The switch continues to generate
+and retain the separate private key for its HTTPS certificate.
 
 OPNsense API keys and secrets can be supplied directly through environment
 variables, which is convenient for interactive or manual use:

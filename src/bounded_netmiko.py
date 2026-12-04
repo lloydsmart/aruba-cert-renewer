@@ -17,6 +17,7 @@ from netmiko.netmiko_globals import MAX_BUFFER
 
 from bounded_paramiko import (
     BoundedSSHClient,
+    BoundedSSHClientKeyOnly,
     BoundedSSHClientNoAuth,
     SSHBinaryPacketLimitError,
     assert_paramiko_contract,
@@ -139,9 +140,20 @@ class BoundedArubaConnection(HPProcurveSSH):
         super().__init__(**kwargs)
 
     def _get_ssh_client_instance(self):
+        if self.pkey is not None:
+            return BoundedSSHClientKeyOnly()
         if not self.use_keys and not self.allow_agent and not self.password:
             return BoundedSSHClientNoAuth()
         return BoundedSSHClient()
+
+    def enable(self, *args, **kwargs):
+        if self.pkey is None:
+            return super().enable(*args, **kwargs)
+        # ProCurve session preparation calls enable() before disabling paging.
+        # A key-only session must already have the switch's manager prompt.
+        if self.find_prompt() != self.base_prompt + "#":
+            raise ValueError("SSH private-key login requires direct manager privilege")
+        return ""
 
     def special_login_handler(self, delay_factor=1.0):
         if type(self.channel) is not SSHChannel:

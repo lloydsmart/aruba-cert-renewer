@@ -21,3 +21,7 @@ services:
       - ./secrets/opnsense_api_key:/run/secrets/opnsense_api_key:ro
       - ./secrets/opnsense_api_secret:/run/secrets/opnsense_api_secret:ro
       - ./secrets/aruba_example_switch_password:/run/secrets/aruba_example_switch_password:ro
+      # For key authentication, replace the password mount with the key mount.
+      # - ./secrets/aruba_example_switch_key:/run/secrets/aruba_example_switch_key:ro
+      # For an encrypted key, also mount its passphrase.
+      # - ./secrets/aruba_example_key_passphrase:/run/secrets/aruba_example_key_passphrase:ro

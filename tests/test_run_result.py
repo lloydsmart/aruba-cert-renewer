@@ -11,6 +11,7 @@ from urllib.error import URLError
 from uuid import UUID
 
 import pytest
+from paramiko import RSAKey
 
 import aruba_cert_renewer as checker
 import opnsense_client
@@ -484,6 +485,35 @@ def test_json_accepts_noninteractive_switch_credentials(
     assert code == 0
     assert result["results"][0]["outcome"] == "success_no_change"
     assert all(value not in output for value in expected)
+
+
+def test_json_selects_credentials_per_switch(
+    monkeypatch, capsys, tmp_path, json_environment
+):
+    key = RSAKey.generate(2048)
+    key_path = tmp_path / "test-key"
+    key.write_private_key_file(str(key_path))
+    json_environment[0].update(private_key_file=str(key_path))
+    monkeypatch.setattr(checker, "get_switch_credentials", REAL_GET_SWITCH_CREDENTIALS)
+    monkeypatch.setenv("ARUBA_SSH_USERNAME", "synthetic-user")
+    monkeypatch.setenv("ARUBA_SSH_PASSWORD", "synthetic-password")
+    checked = []
+
+    def check_switch(switch, username, credential, warning_days):
+        checked.append(switch["name"])
+        assert username == "synthetic-user"
+        if switch["name"] == "SWITCH-A":
+            assert isinstance(credential, RSAKey) and credential == key
+        else:
+            assert credential == "synthetic-password"
+        return "ok"
+
+    monkeypatch.setattr(checker, "check_switch", check_switch)
+    code, _, output = invoke(monkeypatch, capsys)
+    assert code == 0
+    assert checked == ["SWITCH-A", "SWITCH-B"]
+    assert "synthetic-password" not in output
+    assert key_path.read_text().splitlines()[1] not in output
 
 
 def test_json_missing_credentials_only_fail_affected_switch(

@@ -9,7 +9,7 @@ from importlib.metadata import version
 
 from netmiko.base_connection import BaseConnection
 from netmiko.hp.hp_procurve import HPProcurveSSH, SSHClient_noauth
-from paramiko import SSHClient, Transport
+from paramiko import AuthenticationException, SSHClient, Transport
 from paramiko.packet import Packetizer
 from paramiko.util import u
 
@@ -319,3 +319,35 @@ class BoundedSSHClient(SSHClient):
 
 class BoundedSSHClientNoAuth(BoundedSSHClient, SSHClient_noauth):
     """Preserve Netmiko's no-auth path when a caller selects it."""
+
+
+class BoundedSSHClientKeyOnly(BoundedSSHClient):
+    """Use exactly one public-key attempt after SSHClient verifies the host."""
+
+    def _auth(
+        self,
+        username,
+        password,
+        pkey,
+        key_filenames,
+        allow_agent,
+        look_for_keys,
+        passphrase,
+    ):
+        if (
+            pkey is None
+            or password is not None
+            or key_filenames
+            or allow_agent
+            or look_for_keys
+            or passphrase is not None
+        ):
+            raise AuthenticationException(
+                "Conflicting SSH private-key authentication settings"
+            )
+        transport = self.get_transport()
+        transport.auth_publickey(username, pkey)
+        if not transport.is_authenticated():
+            raise AuthenticationException(
+                "SSH private-key authentication was incomplete"
+            )

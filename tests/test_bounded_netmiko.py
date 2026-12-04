@@ -89,6 +89,20 @@ def make_connection(chunks=(), **kwargs):
     return conn
 
 
+@pytest.mark.parametrize("prompt", ["switch#", "switch>", "other#", "Password:"])
+def test_key_login_requires_direct_manager_prompt(monkeypatch, prompt):
+    conn = make_connection()
+    conn.pkey = object()
+    conn.base_prompt = "switch"
+    monkeypatch.setattr(conn, "find_prompt", lambda: prompt)
+    if prompt == "switch#":
+        assert conn.enable() == ""
+    else:
+        with pytest.raises(ValueError, match="direct manager privilege"):
+            conn.enable()
+    assert conn.remote_conn.writes == []
+
+
 def test_dependency_and_installation_contract():
     assert_netmiko_contract()
     assert issubclass(BoundedArubaConnection, HPProcurveSSH)

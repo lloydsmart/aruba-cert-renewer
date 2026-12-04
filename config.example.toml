@@ -28,3 +28,7 @@ host = "switch.example.com"
 additional_sans = ["192.0.2.10"]
 username = "cert-renewer"
 password_file = "/run/secrets/aruba_example_switch_password"
+# For direct manager login with an RSA key, replace password_file with:
+# private_key_file = "/run/secrets/aruba_example_switch_key"
+# For an encrypted key, also set:
+# private_key_passphrase_file = "/run/secrets/aruba_example_key_passphrase"

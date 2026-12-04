@@ -43,6 +43,7 @@ from netmiko.exceptions import (
     NetmikoAuthenticationException,
     NetmikoTimeoutException,
 )
+from paramiko import RSAKey
 
 from bounded_netmiko import (
     CONFIG_READ_BYTES,
@@ -79,6 +80,7 @@ MAX_CERTIFICATE_INPUT_BYTES = 64 * 1024
 MAX_CONFIG_FILE_BYTES = 1024 * 1024
 MAX_KNOWN_HOSTS_FILE_BYTES = 256 * 1024
 MAX_VERIFICATION_CA_FILE_BYTES = 1024 * 1024
+MAX_SSH_PRIVATE_KEY_BYTES = 64 * 1024
 MAX_PASSWORD_FILE_BYTES = 16 * 1024
 MAX_ADDITIONAL_SANS = 100
 MAX_SHOW_VERSION_OUTPUT_BYTES = 16 * 1024
@@ -563,6 +565,13 @@ def validate_config(config, config_file=DEFAULT_CONFIG_FILE):
                 "password_file, ARUBA_SSH_PASSWORD, or interactive input"
             )
 
+        if {"private_key", "private_key_passphrase", "passphrase"} & switch.keys():
+            raise ValueError("SSH private keys and passphrases must come from files")
+        if "private_key_file" in switch and "password_file" in switch:
+            raise ValueError("Configure only one of private_key_file and password_file")
+        if "private_key_passphrase_file" in switch and "private_key_file" not in switch:
+            raise ValueError("private_key_passphrase_file requires private_key_file")
+
         for field in required_fields:
             value = switch.get(field)
 
@@ -599,20 +608,24 @@ def validate_config(config, config_file=DEFAULT_CONFIG_FILE):
         if username is not None:
             validate_ssh_username(username, f"Switch entry {index} username")
 
-        password_file = switch.get("password_file")
-        if password_file is not None and (
-            not isinstance(password_file, str)
-            or not password_file
-            or not password_file.strip()
-            or "\x00" in password_file
-            or any(
-                ord(character) < 32 or ord(character) == 127
-                for character in password_file
-            )
+        for field in (
+            "password_file",
+            "private_key_file",
+            "private_key_passphrase_file",
         ):
-            raise ValueError(
-                f"Switch entry {index} password_file must be a non-empty safe path"
-            )
+            if field not in switch:
+                continue
+            path = switch[field]
+            if (
+                not isinstance(path, str)
+                or not path.strip()
+                or any(
+                    ord(character) < 32 or ord(character) == 127 for character in path
+                )
+            ):
+                raise ValueError(
+                    f"Switch entry {index} {field} must be a non-empty safe path"
+                )
 
         normalized_name = switch["name"].casefold()
 
@@ -651,27 +664,21 @@ def validate_ssh_username(username, field_name="SSH username"):
     return username
 
 
-def read_password_file(configured_path, config_file):
-    password_file = resolve_config_relative_path(configured_path, config_file)
-
+def read_password_file(configured_path, config_file, *, field="password_file"):
+    path = resolve_config_relative_path(configured_path, config_file)
+    source = f"switches.{field}"
     with open_secure_file(
-        password_file,
-        source_name="switches.password_file",
+        path, source_name=source, disclose_path=field == "password_file"
     ) as file:
         try:
             password_bytes = file.read(MAX_PASSWORD_FILE_BYTES + 1)
         except OSError:
-            raise ValueError(
-                f"switches.password_file cannot be read: {password_file}"
-            ) from None
+            raise ValueError(f"{source} cannot be read") from None
 
     if len(password_bytes) > MAX_PASSWORD_FILE_BYTES:
-        raise ValueError(
-            f"switches.password_file exceeds {MAX_PASSWORD_FILE_BYTES} bytes: "
-            f"{password_file}"
-        )
+        raise ValueError(f"{source} exceeds {MAX_PASSWORD_FILE_BYTES} bytes")
     if b"\x00" in password_bytes:
-        raise ValueError(f"switches.password_file contains NUL: {password_file}")
+        raise ValueError(f"{source} contains NUL")
 
     if password_bytes.endswith(b"\r\n"):
         password_bytes = password_bytes[:-2]
@@ -679,18 +686,60 @@ def read_password_file(configured_path, config_file):
         password_bytes = password_bytes[:-1]
 
     if not password_bytes:
-        raise ValueError(f"switches.password_file is empty: {password_file}")
+        raise ValueError(f"{source} is empty")
     if b"\r" in password_bytes or b"\n" in password_bytes:
-        raise ValueError(
-            f"switches.password_file must contain exactly one line: {password_file}"
-        )
+        raise ValueError(f"{source} must contain exactly one line")
 
     try:
         return password_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        raise ValueError(
-            f"switches.password_file must contain valid UTF-8: {password_file}"
-        ) from None
+        raise ValueError(f"{source} must contain valid UTF-8") from None
+
+
+def read_ssh_private_key(switch, config_file):
+    path = resolve_config_relative_path(switch["private_key_file"], config_file)
+    source = "switches.private_key_file"
+    with open_secure_file(path, source_name=source, disclose_path=False) as file:
+        try:
+            data = file.read(MAX_SSH_PRIVATE_KEY_BYTES + 1)
+        except OSError:
+            raise ValueError(f"{source} cannot be read") from None
+    if len(data) > MAX_SSH_PRIVATE_KEY_BYTES:
+        raise ValueError(f"{source} exceeds {MAX_SSH_PRIVATE_KEY_BYTES} bytes")
+
+    passphrase = None
+    if "private_key_passphrase_file" in switch:
+        passphrase = read_password_file(
+            switch["private_key_passphrase_file"],
+            config_file,
+            field="private_key_passphrase_file",
+        ).encode("utf-8")
+
+    # Both loaders accept text surrounding an armored key. Require a single
+    # complete block so that a bundle cannot silently select the first identity.
+    block = re.fullmatch(
+        rb"-----BEGIN ((?:OPENSSH |RSA |ENCRYPTED )?PRIVATE KEY)-----\r?\n"
+        rb"(?:Proc-Type: 4,ENCRYPTED\r?\nDEK-Info: [A-Za-z0-9-]+,[0-9a-fA-F]+\r?\n\r?\n)?"
+        rb"(?:[A-Za-z0-9+/=]+\r?\n)+-----END \1-----(?:\r?\n)?",
+        data,
+    )
+    if not block:
+        raise ValueError(f"{source} must contain one armored private key")
+    loader = (
+        serialization.load_ssh_private_key
+        if block[1] == b"OPENSSH PRIVATE KEY"
+        else serialization.load_pem_private_key
+    )
+    try:
+        key = loader(data, password=passphrase)
+    except Exception:
+        # Decoder errors can quote input. Discard their context at this boundary.
+        key = None
+    if key is None:
+        raise ValueError(f"{source} could not be decoded or decrypted")
+    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048:
+        raise ValueError(f"{source} requires an RSA private key of at least 2048 bits")
+    return RSAKey(key=key)
 
 
 def get_switch_credentials(switch, config_file, *, allow_prompt=True):
@@ -701,6 +750,9 @@ def get_switch_credentials(switch, config_file, *, allow_prompt=True):
             raise ValueError("SSH username is required in non-interactive mode")
         username = input(f"SSH username for {display_name}: ")
     username = validate_ssh_username(username)
+
+    if "private_key_file" in switch:
+        return username, read_ssh_private_key(switch, config_file)
 
     if "password_file" in switch:
         password = read_password_file(switch["password_file"], config_file)
@@ -1587,7 +1639,7 @@ def build_opnsense_certificate_description(certificate_name, common_name):
 def sign_pending_csr(
     switch,
     username,
-    password,
+    credential,
     certificate_name,
     csr_settings,
     opnsense_settings,
@@ -1605,7 +1657,7 @@ def sign_pending_csr(
     csr_pem = retrieve_csr(
         switch,
         username,
-        password,
+        credential,
         certificate_name,
         csr_settings,
         **retrieval_kwargs,
@@ -1699,12 +1751,22 @@ def snapshot_known_hosts(switch):
             logging.warning("SSH known_hosts snapshot could not be removed")
 
 
-def get_device_parameters(switch, username, password, snapshot):
+def get_device_parameters(switch, username, credential, snapshot):
+    if "private_key_file" in switch:
+        if not isinstance(credential, RSAKey) or not credential.can_sign():
+            raise ValueError("Configured SSH private key is required")
+        auth = {"pkey": credential}
+    else:
+        if not isinstance(credential, str) or not credential:
+            raise ValueError("SSH password is required")
+        auth = {"password": credential}
     return {
         "device_type": "aruba_osswitch",
         "host": switch["host"],
         "username": username,
-        "password": password,
+        **auth,
+        "use_keys": False,  # Netmiko maps this to Paramiko look_for_keys.
+        "allow_agent": False,
         "conn_timeout": 10,
         "banner_timeout": 15,
         "auth_timeout": 15,
@@ -1720,9 +1782,9 @@ def get_device_parameters(switch, username, password, snapshot):
 
 
 @contextmanager
-def ssh_connection(switch, username, password):
+def ssh_connection(switch, username, credential):
     with snapshot_known_hosts(switch) as snapshot:
-        device = get_device_parameters(switch, username, password, snapshot)
+        device = get_device_parameters(switch, username, credential, snapshot)
         with ConnectHandler(**device) as connection:
             yield connection
 
@@ -1810,10 +1872,10 @@ class LiveHTTPSVerificationError(ValueError):
     """A renewal HTTPS failure after certificate installation completed."""
 
 
-def renewal_preflight(switch, username, password, *, now=None):
+def renewal_preflight(switch, username, credential, *, now=None):
     """Read switch certificate state and select a safe renewal name."""
     try:
-        with ssh_connection(switch, username, password) as connection:
+        with ssh_connection(switch, username, credential) as connection:
             summary_output = _send_command(
                 connection,
                 "show crypto pki local-certificate summary",
@@ -1856,7 +1918,7 @@ def renewal_preflight(switch, username, password, *, now=None):
 def renew_certificate(
     switch,
     username,
-    password,
+    credential,
     csr_settings,
     opnsense_settings,
     verification_ca_snapshot,
@@ -1870,7 +1932,7 @@ def renew_certificate(
     preflight = renewal_preflight(
         switch,
         username,
-        password,
+        credential,
         now=now,
     )
     if progress:
@@ -1886,7 +1948,7 @@ def renew_certificate(
         generate_csr(
             switch,
             username,
-            password,
+            credential,
             certificate_name,
             csr_settings,
         )
@@ -1904,7 +1966,7 @@ def renew_certificate(
         certificate_pem = sign_pending_csr(
             switch,
             username,
-            password,
+            credential,
             certificate_name,
             csr_settings,
             opnsense_settings,
@@ -1924,7 +1986,7 @@ def renew_certificate(
         certificate = install_pending_certificate(
             switch,
             username,
-            password,
+            credential,
             certificate_name,
             certificate_pem,
             csr_settings,
@@ -1981,7 +2043,7 @@ def retrieve_and_validate_csr(connection, switch, certificate_name, csr_settings
 def generate_csr(
     switch,
     username,
-    password,
+    credential,
     certificate_name,
     csr_settings,
 ):
@@ -1993,7 +2055,7 @@ def generate_csr(
     csr_creation_attempted = False
 
     try:
-        with ssh_connection(switch, username, password) as connection:
+        with ssh_connection(switch, username, credential) as connection:
             summary_output = _send_command(
                 connection,
                 "show crypto pki local-certificate summary",
@@ -2093,7 +2155,7 @@ def generate_csr(
 def retrieve_csr(
     switch,
     username,
-    password,
+    credential,
     certificate_name,
     csr_settings,
     *,
@@ -2106,7 +2168,7 @@ def retrieve_csr(
     csr_settings = validate_csr_settings(csr_settings)
 
     try:
-        with ssh_connection(switch, username, password) as connection:
+        with ssh_connection(switch, username, credential) as connection:
             summary_output = _send_command(
                 connection,
                 "show crypto pki local-certificate summary",
@@ -2350,7 +2412,7 @@ def install_signed_certificate(
 def install_pending_certificate(
     switch,
     username,
-    password,
+    credential,
     certificate_name,
     certificate_pem,
     csr_settings,
@@ -2371,7 +2433,7 @@ def install_pending_certificate(
     installation_completed = False
 
     try:
-        with ssh_connection(switch, username, password) as connection:
+        with ssh_connection(switch, username, credential) as connection:
             summary_output = _send_command(
                 connection,
                 "show crypto pki local-certificate summary",
@@ -2662,11 +2724,11 @@ def _live_https_timeout(deadline, socket_timeout):
     return min(socket_timeout, remaining)
 
 
-def check_switch(switch, username, password, warning_days):
+def check_switch(switch, username, credential, warning_days):
     print_switch_heading(switch)
 
     try:
-        with ssh_connection(switch, username, password) as connection:
+        with ssh_connection(switch, username, credential) as connection:
             version_output = _send_command(
                 connection, "show version", MAX_SHOW_VERSION_OUTPUT_BYTES
             )
@@ -2841,11 +2903,11 @@ def renew_due_certificates(
     results = []
 
     for switch in switches:
-        username = password = None
+        username = credential = None
         result = None
         try:
             try:
-                username, password = get_switch_credentials(switch, config_file)
+                username, credential = get_switch_credentials(switch, config_file)
             except ValueError as error:
                 print_switch_heading(switch)
                 print_terminal("Status:           ERROR")
@@ -2865,7 +2927,7 @@ def renew_due_certificates(
 
             with lifecycle_lock(switch["host"]):
                 try:
-                    status = check_switch(switch, username, password, warning_days)
+                    status = check_switch(switch, username, credential, warning_days)
                 except Exception as error:
                     print_terminal("Status:           ERROR")
                     print_terminal(f"Reason:           {error}")
@@ -2887,7 +2949,7 @@ def renew_due_certificates(
                     renew_certificate(
                         switch,
                         username,
-                        password,
+                        credential,
                         csr_settings,
                         opnsense_settings,
                         verification_ca_snapshot,
@@ -2955,7 +3017,7 @@ def renew_due_certificates(
             print_terminal("Action:           No renewal attempted")
             result = "error"
         finally:
-            username = password = None
+            username = credential = None
             if result is not None:
                 results.append(result)
 
@@ -2991,7 +3053,7 @@ def run_explicit_operation(
     if args.renew or args.install_certificate:
         require_verification_ca_snapshot(verification_ca_snapshot)
     try:
-        username, password = get_switch_credentials(switches[0], args.config)
+        username, credential = get_switch_credentials(switches[0], args.config)
     except ValueError as error:
         print_terminal(f"Error: {error}", file=sys.stderr)
         return EXIT_ERROR
@@ -3003,7 +3065,7 @@ def run_explicit_operation(
             renew_certificate(
                 switch,
                 username,
-                password,
+                credential,
                 csr_settings,
                 opnsense_settings,
                 verification_ca_snapshot,
@@ -3021,7 +3083,7 @@ def run_explicit_operation(
             certificate = install_pending_certificate(
                 switch,
                 username,
-                password,
+                credential,
                 args.certificate_name,
                 certificate_pem,
                 csr_settings,
@@ -3079,7 +3141,7 @@ def run_explicit_operation(
             certificate_pem = sign_pending_csr(
                 switch,
                 username,
-                password,
+                credential,
                 args.certificate_name,
                 csr_settings,
                 opnsense_settings,
@@ -3104,7 +3166,7 @@ def run_explicit_operation(
                 csr_pem = generate_csr(
                     switch,
                     username,
-                    password,
+                    credential,
                     args.certificate_name,
                     csr_settings,
                 )
@@ -3113,7 +3175,7 @@ def run_explicit_operation(
                 csr_pem = retrieve_csr(
                     switch,
                     username,
-                    password,
+                    credential,
                     args.certificate_name,
                     csr_settings,
                 )
@@ -3288,13 +3350,13 @@ def _json_failure(item, error):
         )
 
 
-def _json_renew(item, switch, username, password, settings, *, warning_days=None):
+def _json_renew(item, switch, username, credential, settings, *, warning_days=None):
     item.stage = Stage.PREFLIGHT
     try:
         renew_certificate(
             switch,
             username,
-            password,
+            credential,
             settings["csr"],
             settings["opnsense"],
             settings["ca"],
@@ -3313,16 +3375,16 @@ def _json_renew(item, switch, username, password, settings, *, warning_days=None
         item.message = "Certificate renewal verified by live HTTPS."
 
 
-def _json_explicit(item, args, switch, username, password, settings):
+def _json_explicit(item, args, switch, username, credential, settings):
     operation = _json_operation(args)
     if operation == "renew_now":
-        _json_renew(item, switch, username, password, settings)
+        _json_renew(item, switch, username, credential, settings)
         return
     try:
         if operation == "generate_csr":
             item.stage = Stage.CSR_GENERATION
             csr = generate_csr(
-                switch, username, password, args.certificate_name, settings["csr"]
+                switch, username, credential, args.certificate_name, settings["csr"]
             )
             _json_progress(item, "csr_confirmed")
             write_or_print_csr(csr, args.csr_output)
@@ -3333,7 +3395,7 @@ def _json_explicit(item, args, switch, username, password, settings):
             csr = retrieve_csr(
                 switch,
                 username,
-                password,
+                credential,
                 args.certificate_name,
                 settings["csr"],
                 progress=lambda event: _json_progress(item, event),
@@ -3347,7 +3409,7 @@ def _json_explicit(item, args, switch, username, password, settings):
             certificate_pem = sign_pending_csr(
                 switch,
                 username,
-                password,
+                credential,
                 args.certificate_name,
                 settings["csr"],
                 settings["opnsense"],
@@ -3378,7 +3440,7 @@ def _json_explicit(item, args, switch, username, password, settings):
             certificate = install_pending_certificate(
                 switch,
                 username,
-                password,
+                credential,
                 args.certificate_name,
                 settings["certificate_pem"],
                 settings["csr"],
@@ -3437,11 +3499,11 @@ def _json_explicit(item, args, switch, username, password, settings):
 
 
 def _json_process_target(
-    item, args, run, switch, username, password, warning_days, settings
+    item, args, run, switch, username, credential, warning_days, settings
 ):
     if run.operation in {"inspect", "renew_due"}:
         item.stage = Stage.INSPECTION
-        status = check_switch(switch, username, password, warning_days)
+        status = check_switch(switch, username, credential, warning_days)
         if status == "error":
             item.reason_code = Reason.INSPECTION_FAILED
             item.message = "Switch certificate inspection failed."
@@ -3456,7 +3518,7 @@ def _json_process_target(
                     item,
                     switch,
                     username,
-                    password,
+                    credential,
                     settings,
                     warning_days=warning_days,
                 )
@@ -3469,7 +3531,7 @@ def _json_process_target(
             item.reason_code = Reason.INSPECTION_FAILED
             item.message = "Switch certificate inspection returned an unknown status."
     else:
-        _json_explicit(item, args, switch, username, password, settings)
+        _json_explicit(item, args, switch, username, credential, settings)
 
 
 def _run_json(args, run):
@@ -3507,7 +3569,7 @@ def _run_json(args, run):
         item = SwitchResult(target=switch["name"])
         run.results.append(item)
         try:
-            username, password = get_switch_credentials(
+            username, credential = get_switch_credentials(
                 switch, args.config, allow_prompt=False
             )
         except Exception:
@@ -3531,13 +3593,20 @@ def _run_json(args, run):
                         run,
                         switch,
                         username,
-                        password,
+                        credential,
                         warning_days,
                         settings,
                     )
             else:
                 _json_process_target(
-                    item, args, run, switch, username, password, warning_days, settings
+                    item,
+                    args,
+                    run,
+                    switch,
+                    username,
+                    credential,
+                    warning_days,
+                    settings,
                 )
         except LifecycleLockReleaseError:
             if (
@@ -3572,7 +3641,7 @@ def _run_json(args, run):
         except Exception as error:
             _json_failure(item, error)
         finally:
-            username = password = None
+            username = credential = None
 
     if any(
         item.outcome
@@ -3728,7 +3797,7 @@ def main():
     results = []
     for switch in switches:
         try:
-            username, password = get_switch_credentials(switch, args.config)
+            username, credential = get_switch_credentials(switch, args.config)
         except ValueError as error:
             print_switch_heading(switch)
             print_terminal("Status:           ERROR")
@@ -3737,7 +3806,7 @@ def main():
             continue
 
         try:
-            status = check_switch(switch, username, password, warning_days)
+            status = check_switch(switch, username, credential, warning_days)
         except ValueError as error:
             print_switch_heading(switch)
             print_terminal("Status:           ERROR")
