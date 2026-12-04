@@ -90,14 +90,19 @@ def write_classic_archive(
     path: Path,
     marker: bytes = b"candidate layer",
     *,
-    reference: str | list[str] = BUILDER_CANDIDATE_IMAGE,
+    reference: str | list[str] | None = BUILDER_CANDIDATE_IMAGE,
+    architecture: str = "amd64",
     pax_metadata: bool = False,
 ) -> None:
     repo_tags = [reference] if isinstance(reference, str) else reference
     layer_digest = hashlib.sha256(marker).hexdigest()
     layer_path = f"{layer_digest}/layer.tar"
     config = json.dumps(
-        {"rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_digest}"]}},
+        {
+            "os": "linux",
+            "architecture": architecture,
+            "rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_digest}"]},
+        },
         separators=(",", ":"),
     ).encode()
     config_path = hashlib.sha256(config).hexdigest() + ".json"
@@ -130,7 +135,8 @@ def write_oci_archive(
     *,
     compressed_layer: bytes | None = None,
     duplicate_index: bool = False,
-    reference: str | list[str] = BUILDER_CANDIDATE_IMAGE,
+    reference: str | list[str] | None = BUILDER_CANDIDATE_IMAGE,
+    architecture: str = "amd64",
     raw_layer: bool = False,
 ) -> None:
     repo_tags = [reference] if isinstance(reference, str) else reference
@@ -142,7 +148,11 @@ def write_oci_archive(
     diff_id = "sha256:" + hashlib.sha256(marker).hexdigest()
     layer_digest = "sha256:" + hashlib.sha256(compressed).hexdigest()
     config = json.dumps(
-        {"rootfs": {"type": "layers", "diff_ids": [diff_id]}},
+        {
+            "os": "linux",
+            "architecture": architecture,
+            "rootfs": {"type": "layers", "diff_ids": [diff_id]},
+        },
         separators=(",", ":"),
     ).encode()
     config_digest = "sha256:" + hashlib.sha256(config).hexdigest()

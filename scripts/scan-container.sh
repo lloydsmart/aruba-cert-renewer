@@ -5,8 +5,8 @@ set -euo pipefail
 readonly trivy_image='ghcr.io/aquasecurity/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969'
 readonly comparator_image='python:3.14.7-slim-trixie@sha256:cad9a2c871761c413caa6fdd6441c783451e740a48aaeba60ae62a8b53525ef6'
 
-if [[ $# -ne 2 || -z $1 || $1 == -* || -z $2 || $2 == -* ]]; then
-    printf 'Usage: %s DERIVATIVE_IMAGE EXACT_UPSTREAM_IMAGE\n' "$0" >&2
+if [[ ( $# -ne 2 && $# -ne 4 ) || -z $1 || $1 == -* || -z $2 || $2 == -* ]]; then
+    printf 'Usage: %s DERIVATIVE_IMAGE EXACT_UPSTREAM_IMAGE [QUALIFIED_ARCHIVE ARCHIVE_SHA256]\n' "$0" >&2
     exit 2
 fi
 
@@ -37,8 +37,10 @@ for image in "$derivative_image" "$upstream_image"; do
 done
 
 platform_template='{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}'
-platform=$(docker image inspect --format "$platform_template" "$derivative_image")
-upstream_platform=$(docker image inspect --format "$platform_template" "$upstream_image")
+platform_args=()
+if [[ $# -eq 4 ]]; then platform_args=(--platform linux/amd64); fi
+platform=$(docker image inspect "${platform_args[@]}" --format "$platform_template" "$derivative_image")
+upstream_platform=$(docker image inspect "${platform_args[@]}" --format "$platform_template" "$upstream_image")
 if [[ ! $platform =~ ^linux/[a-z0-9]+(/[a-z0-9]+)?$ || $platform != "$upstream_platform" ]]; then
     printf '%s\n' 'Both images must have the same exact Linux platform.' >&2
     exit 2
@@ -57,8 +59,27 @@ trivy_tmp_directory="$temporary_directory/tmp"
 output_directory="$temporary_directory/output"
 mkdir -- "$cache_directory" "$trivy_tmp_directory" "$output_directory"
 
-docker save --output "$derivative_archive" "$derivative_image"
-docker save --output "$upstream_archive" "$upstream_image"
+verify_archive() {
+    local checksum
+    checksum=$(sha256sum <"$derivative_archive")
+    if [[ ${checksum%% *} != "$1" ]]; then
+        printf '%s\n' 'Qualified archive bytes changed before or during vulnerability scanning.' >&2
+        return 1
+    fi
+}
+
+if [[ $# -eq 4 ]]; then
+    derivative_archive=$3
+    if [[ $platform != linux/amd64 || ! $derivative_image =~ ^sha256:[0-9a-f]{64}$ ||
+          ! -f $derivative_archive || -L $derivative_archive || ! $4 =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s\n' 'The qualified derivative image or archive is invalid.' >&2
+        exit 2
+    fi
+    verify_archive "$4"
+else
+    docker save --platform "$platform" --output "$derivative_archive" "$derivative_image"
+fi
+docker save --platform "$platform" --output "$upstream_archive" "$upstream_image"
 
 run_trivy_database_download() {
     local database_flag=$1
@@ -118,7 +139,9 @@ run_trivy_database_download --download-db-only
 run_trivy_database_download --download-java-db-only
 
 printf '%s\n' 'Scanning derivative image for HIGH/CRITICAL vulnerabilities'
+if [[ $# -eq 4 ]]; then verify_archive "$4"; fi
 run_trivy_scan "$derivative_archive" derivative.json
+if [[ $# -eq 4 ]]; then verify_archive "$4"; fi
 
 printf '%s\n' 'Scanning exact upstream image for HIGH/CRITICAL vulnerabilities'
 run_trivy_scan "$upstream_archive" upstream.json

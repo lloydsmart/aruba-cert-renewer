@@ -39,6 +39,15 @@ Docker archive normalization authenticates source config and layer hashes,
 preserves exact image content, and independently validates the normalized
 classic archive. It does not treat an uncompressed export manifest as a registry
 manifest or relax the publisher's archive and registry identity checks.
+The verifier and container CI validate the BuildKit archive against its
+recorded manifest descriptor and config digest before loading it. They
+resolve the loaded tag for `linux/amd64` and use the store's immutable local
+ID for execution and export. The fresh export must match the recorded build
+config digest and the inspected ordered rootfs. Stable promotion starts with
+the verified RC registry digest. Trivy and Syft
+consume the same normalized archive, with its byte hash checked across
+qualification and handoff. The two archive validators check the platform
+in the hashed config. Nested indexes and ambiguous image selection fail closed.
 
 Production deployments should retain the container's non-root UID/GID
 `10001:10001`, read-only root filesystem, and tmpfs-only writable `/tmp`.
@@ -223,7 +232,7 @@ Only the publication job receives `packages: write`, `attestations: write`, and
 the repository-scoped `GITHUB_TOKEN`, not a personal access token, only after
 the verified candidate has been imported and checked.
 
-The unprivileged job exports the tested image with `docker save` and creates a
+The unprivileged job exports the pinned image with `docker save` and creates a
 canonical, bounded manifest for an exact three-file handoff. The manifest binds
 the archive size and SHA-256, independently parsed config digest, optional OCI
 manifest and archive-index digests, reconstructed Syft-native manifest digest,
@@ -244,8 +253,12 @@ authority. OCI-layout archives must contain exactly one index descriptor that
 selects one supported image manifest; nested indexes and multiple descriptors
 are rejected. Classic single-image Docker archives are supported without
 claiming an unavailable archive manifest or index digest. The publisher then
-loads the archive and verifies source, license and immutable-icon labels before
-registry authentication. This binding assumes the pinned scanner honestly
+loads the archive and verifies its platform, ordered rootfs and source, license
+and immutable-icon labels before registry authentication. The registry check
+verifies the raw manifest hash and config descriptor, then inspects the pull
+by digest. Docker's target descriptor, when present, must identify that
+registry manifest. A classic store instead identifies the config by its local
+image ID. Both paths verify the platform and ordered rootfs. This binding assumes the pinned scanner honestly
 reports the inventory it observed; it does not prove an intentionally dishonest
 scanner produced an accurate package list.
 

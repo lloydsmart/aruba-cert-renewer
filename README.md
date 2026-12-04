@@ -318,7 +318,10 @@ tested published OCI image
 OCI sha256 manifest digest
 ```
 
-The builder exports before scanning and gives pinned Syft the archive directly.
+The builder smoke-tests the immutable local image ID and exports that image
+for `linux/amd64`. Docker API 1.49 or later is required for these release and
+container CI checks. Trivy and pinned Syft read the same verified candidate
+archive. Container CI exercises qualification without publishing.
 A display-only source-name setting keeps the public package name stable; no
 source-version override is supplied or trusted. Both independent validators accept
 only one unambiguous image. They validate the config and every ordered layer,

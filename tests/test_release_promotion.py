@@ -67,7 +67,12 @@ def test_normalization_preserves_exact_image_and_publisher_format(
     else:
         write_oci_archive(source, raw_layer=representation == "raw-oci")
     before = candidate.inspect_archive(source, allow_raw_oci=True)
-    normalizer.normalize(source, output)
+    normalizer.normalize(
+        source,
+        output,
+        before["layer_diff_ids"],
+        expected_config_digest=before["config_digest"],
+    )
     after = candidate.inspect_archive(output)
     assert after["format"] == "docker-single-image"
     assert after["manifest_digest"] is None
@@ -87,20 +92,26 @@ def test_uncompressed_oci_remains_rejected_at_handoff_boundary(tmp_path):
 def test_normalization_rejects_tampered_layer_before_output(tmp_path):
     source, output = tmp_path / "source.tar", tmp_path / "output.tar"
     write_oci_archive(source, raw_layer=True)
+    expected_diff_ids = candidate.inspect_archive(source, allow_raw_oci=True)[
+        "layer_diff_ids"
+    ]
     source.write_bytes(
         source.read_bytes().replace(b"candidate layer", b"tampered! layer")
     )
     with pytest.raises(candidate.CandidateError):
-        normalizer.normalize(source, output)
+        normalizer.normalize(source, output, expected_diff_ids)
     assert not output.exists()
 
 
 def test_normalization_never_overwrites_an_output(tmp_path):
     source, output = tmp_path / "source.tar", tmp_path / "output.tar"
     write_oci_archive(source, raw_layer=True)
+    expected_diff_ids = candidate.inspect_archive(source, allow_raw_oci=True)[
+        "layer_diff_ids"
+    ]
     output.write_text("preserve")
     with pytest.raises(FileExistsError):
-        normalizer.normalize(source, output)
+        normalizer.normalize(source, output, expected_diff_ids)
     assert output.read_text() == "preserve"
 
 
@@ -117,7 +128,10 @@ def test_normalized_handoff_passes_independent_publisher(tmp_path, monkeypatch):
     source = tmp_path / "raw-oci.tar"
     write_oci_archive(source, raw_layer=True)
     output = tmp_path / "normalized.tar"
-    normalizer.normalize(source, output)
+    expected_diff_ids = candidate.inspect_archive(source, allow_raw_oci=True)[
+        "layer_diff_ids"
+    ]
+    normalizer.normalize(source, output, expected_diff_ids)
     archive = directory / candidate.ARCHIVE_NAME
     archive.write_bytes(output.read_bytes())
     identity = candidate.inspect_archive(archive)

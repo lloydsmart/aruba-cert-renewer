@@ -24,12 +24,12 @@ else
     exit 1
 fi
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     "$image" \
     --help >/dev/null
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -38,7 +38,7 @@ docker run --rm \
     "$image" \
     --help >/dev/null
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     --read-only \
     --entrypoint python \
@@ -60,14 +60,14 @@ expected_unraid_icon="https://raw.githubusercontent.com/lloydsmart/aruba-cert-re
 [[ "$default_command" == '["--config","/config/config.toml","--renew-due"]' ]]
 [[ "$unraid_icon" == "$expected_unraid_icon" ]]
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     --read-only \
     --entrypoint /bin/sh \
     "$image" \
     -c 'test -z "$(find /config /run/secrets /run/aruba-cert-renewer-lifecycle -mindepth 1 -print -quit)" && test ! -w /app/src/aruba_cert_renewer.py && test ! -w /run/aruba-cert-renewer-lifecycle'
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     --user 0:0 \
     --mount "type=bind,src=$temporary_directory,dst=/staging" \
@@ -81,7 +81,7 @@ docker run --rm \
 [[ "$(stat -c '%u:%g %a' "$temporary_directory/opnsense_api_key")" == "0:10001 440" ]]
 [[ "$(stat -c '%u:%g %a' "$temporary_directory/opnsense_api_secret")" == "0:10001 440" ]]
 
-docker run --rm \
+docker run --pull never --rm \
     --network none \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -109,7 +109,7 @@ ARUBA_CERT_RENEWER_IMAGE="$image" \
 ARUBA_CERT_RENEWER_IMAGE="$image" \
     docker compose --env-file /dev/null \
         -f "$repository_root/compose.example.yaml" config --format json |
-    docker run --rm -i \
+    docker run --pull never --rm -i \
         --network none \
         --read-only \
         --cap-drop ALL \

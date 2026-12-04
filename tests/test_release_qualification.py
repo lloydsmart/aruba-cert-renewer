@@ -383,7 +383,9 @@ def test_aruba_release_graph_requires_qualification_and_independent_authority():
     ].split("      - name: Generate release SPDX JSON SBOM", 1)[0]
     assert "'  name: aruba-cert-renewer'" in syft_config
     assert "version:" not in syft_config
-    assert workflow.count('run: tests/container-smoke.sh "$CANDIDATE_IMAGE"') == 1
+    assert (
+        workflow.count('run: tests/container-smoke.sh "$QUALIFICATION_IMAGE_ID"') == 1
+    )
     assert "./.github/workflows/deployment.yml" not in workflow
     assert "actions/checkout@" not in publish
     assert "scripts/" not in publish and "pip install" not in publish

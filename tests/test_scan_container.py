@@ -1,5 +1,6 @@
 """Exercise the scanner boundary without a daemon, registry, or network."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -48,6 +49,8 @@ if "--input" in args:
     if mode == "missing-report":
         sys.exit(0)
     target = Path(mounts["/output"]) / Path(args[args.index("--output") + 1]).name
+    if mode == "archive-changed" and target.name == "derivative.json":
+        Path(mounts["/scan/image.tar"]).write_bytes(b"replacement archive")
     result = {"Target": "image", "Class": "os-pkgs", "Type": "debian"}
     if mode == "introduced" and target.name == "derivative.json":
         result["Vulnerabilities"] = [{"VulnerabilityID": "CVE-EXAMPLE", "PkgName": "example",
@@ -148,6 +151,9 @@ def test_wrapper_enforces_real_comparator_and_isolated_shared_scans(
     scans = [call for call in calls if "--input" in call]
     comparisons = [call for call in calls if "python" in call]
     assert len(downloads) == 2 and len(scans) == 2 and len(comparisons) == 1
+    saves = [call for call in calls if call[0] == "save"]
+    assert len(saves) == 2
+    assert all(call[call.index("--platform") + 1] == "linux/amd64" for call in saves)
     cache_mounts = set()
     for call in downloads + scans:
         cache_mounts.update(arg for arg in call if "dst=/cache" in arg)
@@ -172,3 +178,26 @@ def test_invalid_registry_is_not_treated_as_empty(scanner):
     completed, _ = run("derived", UPSTREAM)
     assert completed.returncode == 2
     assert "failed closed" in completed.stderr
+
+
+@pytest.mark.parametrize("mode", ["clean", "archive-changed", "wrong-digest"])
+def test_scan_consumes_only_the_qualified_derivative_archive(scanner, tmp_path, mode):
+    run, _ = scanner
+    archive = tmp_path / "qualification.tar"
+    archive.write_bytes(b"qualified archive")
+    expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if mode == "wrong-digest":
+        expected = "1" * 64
+    completed, calls = run(
+        "sha256:" + "f" * 64, UPSTREAM, str(archive), expected, mode=mode
+    )
+    assert (completed.returncode == 0) == (mode == "clean")
+    saves = [call[-1] for call in calls if call[0] == "save"]
+    assert saves == ([] if mode == "wrong-digest" else [UPSTREAM])
+    scans = [call for call in calls if "--input" in call]
+    if mode == "wrong-digest":
+        assert not scans
+    else:
+        assert f"type=bind,src={archive},dst=/scan/image.tar,readonly" in scans[0]
+    if mode == "archive-changed":
+        assert len(scans) == 1
