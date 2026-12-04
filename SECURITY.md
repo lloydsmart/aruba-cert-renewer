@@ -117,8 +117,8 @@ does not reject an otherwise valid leaf for age alone.
 ## Local Security-Sensitive File Integrity
 
 The application validates `config.toml`, the dedicated SSH `known_hosts` file,
-the public verification CA file, Aruba password files, and OPNsense `*_FILE`
-credentials through a shared fail-closed opener. The final path component must
+the public verification CA file, Aruba passwords, SSH keys and passphrase
+files, and OPNsense `*_FILE` credentials through a shared fail-closed opener. The final path component must
 not be a symbolic link, the opened descriptor must identify a regular file,
 and the owner UID must be either root or the process effective UID. Files that
 are group-writable or world-writable are rejected. Owner-write and additional
@@ -733,6 +733,24 @@ deliberately written to stdout is not passed through this display transformation
 Netmiko DEBUG logging is suppressed only while reading CSR-bearing creation and
 named-detail responses, and while pasting a certificate. The prior logging
 state is restored after each read, including on exceptions.
+
+## Aruba SSH Client Authentication
+
+Each switch can select one SSH private key through `private_key_file`. The
+renewer reads up to 64 KiB from the validated descriptor and passes the parsed
+RSA signing key in memory to Netmiko. Encrypted keys use the optional
+`private_key_passphrase_file` with the password file's single-line and size
+limits. Decryption happens locally. The switch receives the public key and
+signature. Mount each secret read-only.
+
+After strict host-key verification, key mode attempts one public-key login.
+A rejected key or demand for a second factor ends authentication. Passwords,
+agents, default identities and adjacent SSH certificates are never consulted.
+A successful login must already have a manager shell for Netmiko session
+preparation. Key mode checks the prompt and fails before certificate commands
+if manager privilege is missing. Password login retains its existing enable
+handling. RSA user signatures use SHA-2, including with peers that omit
+`server-sig-algs`.
 
 ## Aruba SSH Host-Key Trust
 

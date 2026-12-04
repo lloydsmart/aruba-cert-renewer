@@ -12,8 +12,10 @@ The validated public CSR goes only to that file. Explicit signed-certificate fil
 output remains available. Existing files are never overwritten.
 
 JSON mode never prompts for switch credentials. Each switch needs a configured
-username or `ARUBA_SSH_USERNAME`, and a configured password file or
-`ARUBA_SSH_PASSWORD`. Missing credentials fail that switch before network access.
+username or `ARUBA_SSH_USERNAME`. For key login, configure `private_key_file`
+and, for an encrypted key, `private_key_passphrase_file`. Password login uses
+`password_file` or `ARUBA_SSH_PASSWORD`. Missing credentials fail that switch
+before network access.
 
 ## Fields
 

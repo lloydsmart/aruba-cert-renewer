@@ -83,6 +83,7 @@ def test_dependency_contract_and_chain():
     assert issubclass(BoundedPacketizer, Packetizer)
     assert issubclass(BoundedArubaConnection, netmiko.hp.hp_procurve.HPProcurveSSH)
     conn = BoundedArubaConnection.__new__(BoundedArubaConnection)
+    conn.pkey = None
     conn.use_keys, conn.allow_agent, conn.password = False, False, "synthetic"
     assert isinstance(conn._get_ssh_client_instance(), BoundedSSHClient)
     conn.password = ""
@@ -621,7 +622,8 @@ def test_binary_overflow_through_client_and_netmiko_before_shell(tmp_path, monke
 
 
 class SyntheticServer(paramiko.ServerInterface):
-    def __init__(self, observed, auth):
+    def __init__(self, observed, auth, authorized_key=None):
+        self.authorized_key = authorized_key
         self.observed = observed
         self.auth = auth
 
@@ -632,6 +634,18 @@ class SyntheticServer(paramiko.ServerInterface):
             if self.auth == "password"
             else paramiko.AUTH_FAILED
         )
+
+    def check_auth_publickey(self, username, key):
+        self.observed.append("auth-publickey")
+        if key != self.authorized_key:
+            return paramiko.AUTH_FAILED
+        if self.auth == "publickey":
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_PARTIALLY_SUCCESSFUL
+
+    def check_auth_interactive(self, username, submethods):
+        self.observed.append("auth-interactive")
+        return paramiko.AUTH_FAILED
 
     def check_auth_none(self, username):
         self.observed.append("auth-none")
@@ -654,7 +668,9 @@ class SyntheticServer(paramiko.ServerInterface):
         return True
 
 
-def start_server(key, prelude=b"", auth="password"):
+def start_server(
+    key, prelude=b"", auth="password", *, authorized_key=None, sha256_only=False
+):
     client_sock, server_sock = socket.socketpair()
     observed = []
     done = threading.Event()
@@ -664,9 +680,17 @@ def start_server(key, prelude=b"", auth="password"):
         try:
             if prelude:
                 server_sock.sendall(prelude)
-            transport = Transport(server_sock)
+            transport = Transport(
+                server_sock,
+                server_sig_algs=sha256_only,
+                disabled_algorithms={"pubkeys": ["rsa-sha2-512"]}
+                if sha256_only
+                else None,
+            )
             transport.add_server_key(key)
-            transport.start_server(server=SyntheticServer(observed, auth))
+            transport.start_server(
+                server=SyntheticServer(observed, auth, authorized_key)
+            )
             channel = transport.accept(3)
             if channel is not None:
                 observed.append("shell")
@@ -760,6 +784,89 @@ def test_real_transport_host_key_and_shell_path(tmp_path, monkeypatch, trust, au
         assert observed == [f"auth-{auth}", "shell"]
     else:
         assert not any(item.startswith("auth-") or item == "shell" for item in observed)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "sha256_only"),
+    [
+        ("accepted", False),
+        ("accepted", True),
+        ("rejected", False),
+        ("second-factor", False),
+        ("unknown-host", False),
+    ],
+)
+def test_key_only_authentication_over_real_transport(
+    tmp_path, monkeypatch, scenario, sha256_only
+):
+    from netmiko.exceptions import NetmikoAuthenticationException
+    from netmiko.hp.hp_procurve import HPProcurveSSH
+
+    import aruba_cert_renewer as checker
+
+    host_key = paramiko.RSAKey.generate(2048)
+    key = paramiko.RSAKey.generate(3072)
+    key.write_private_key_file(str(tmp_path / "client-key"))
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.write_text(
+        ""
+        if scenario == "unknown-host"
+        else f"switch.example {host_key.get_name()} {host_key.get_base64()}\n"
+    )
+    switch = {
+        "name": "test",
+        "host": "switch.example",
+        "username": "test",
+        "private_key_file": "client-key",
+        "_ssh_known_hosts_file": known_hosts,
+    }
+    monkeypatch.setenv("ARUBA_SSH_PASSWORD", "unused-test-password")
+    username, credential = checker.get_switch_credentials(
+        switch, tmp_path / "config.toml", allow_prompt=False
+    )
+    client_sock, thread, observed, done = start_server(
+        host_key,
+        auth="password,keyboard-interactive"
+        if scenario == "second-factor"
+        else "publickey",
+        authorized_key=None if scenario == "rejected" else key,
+        sha256_only=sha256_only,
+    )
+    monkeypatch.setattr(HPProcurveSSH, "session_preparation", lambda self: None)
+    monkeypatch.setattr(HPProcurveSSH, "cleanup", lambda self: None)
+    monkeypatch.setattr(
+        checker,
+        "ConnectHandler",
+        lambda **params: BoundedArubaConnection(sock=client_sock, **params),
+    )
+    try:
+        if scenario == "accepted":
+            with checker.ssh_connection(switch, username, credential) as conn:
+                transport = conn.remote_conn_pre.get_transport()
+                assert ("server-sig-algs" in transport.server_extensions) == sha256_only
+                assert transport._agreed_pubkey_algorithm == (
+                    "rsa-sha2-256" if sha256_only else "rsa-sha2-512"
+                )
+                assert type(transport.packetizer) is BoundedPacketizer
+        else:
+            expected = (
+                NetmikoTimeoutException
+                if scenario == "unknown-host"
+                else NetmikoAuthenticationException
+            )
+            with (
+                pytest.raises(expected),
+                checker.ssh_connection(switch, username, credential),
+            ):
+                pytest.fail("unexpected authentication success")
+    finally:
+        done.set()
+        client_sock.close()
+        thread.join(timeout=4)
+    assert not thread.is_alive()
+    attempts = [event for event in observed if event.startswith("auth-")]
+    assert attempts == ([] if scenario == "unknown-host" else ["auth-publickey"])
+    assert ("shell" in observed) == (scenario == "accepted")
 
 
 @pytest.mark.parametrize("keyword", ["gss_auth", "gss_kex", "gss_deleg_creds"])

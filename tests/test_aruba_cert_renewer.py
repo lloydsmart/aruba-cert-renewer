@@ -27,6 +27,7 @@ from netmiko.exceptions import (
     NetmikoAuthenticationException,
     NetmikoTimeoutException,
 )
+from paramiko import RSAKey
 from paramiko.hostkeys import HostKeys
 
 import aruba_cert_renewer as checker
@@ -870,6 +871,202 @@ def test_read_password_file_rejects_symlink(tmp_path):
         checker.read_password_file(str(link), tmp_path / "config.toml")
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"private_key_file": 1},
+        {"private_key_file": " "},
+        {"private_key_file": "a\nb"},
+        {"private_key_file": "key", "password_file": "password"},
+        {"private_key_passphrase_file": "passphrase"},
+        {"private_key_file": "key", "private_key_passphrase_file": []},
+        {"private_key_file": "key", "private_key_passphrase_file": "a\x00b"},
+        {"private_key": "synthetic-inline-secret"},
+        {"passphrase": "synthetic-inline-secret"},
+        {"private_key_passphrase": "synthetic-inline-secret"},
+    ],
+)
+def test_invalid_ssh_key_configuration(fields):
+    config = make_config()
+    config["switches"][0].update(fields)
+    with pytest.raises(ValueError) as error:
+        checker.validate_config(config)
+    assert "synthetic-inline-secret" not in str(error.value)
+
+
+@pytest.fixture(scope="module")
+def ssh_rsa_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+
+@pytest.mark.parametrize(
+    "key_format",
+    [
+        serialization.PrivateFormat.OpenSSH,
+        serialization.PrivateFormat.PKCS8,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+    ],
+)
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_key_file_credentials_are_authoritative(
+    tmp_path, monkeypatch, ssh_rsa_key, key_format, encrypted
+):
+    encryption = serialization.NoEncryption()
+    config = make_config()
+    switch = config["switches"][0]
+    switch["private_key_file"] = "key"
+    if encrypted:
+        encryption = serialization.BestAvailableEncryption(b" local test phrase ")
+        passphrase_file = tmp_path / "phrase"
+        passphrase_file.write_bytes(b" local test phrase \r\n")
+        passphrase_file.chmod(0o400)
+        switch["private_key_passphrase_file"] = str(passphrase_file)
+    key_file = tmp_path / "key"
+    key_file.write_bytes(
+        ssh_rsa_key.private_bytes(serialization.Encoding.PEM, key_format, encryption)
+    )
+    key_file.chmod(0o400)
+    monkeypatch.setenv("ARUBA_SSH_PASSWORD", "unused")
+    monkeypatch.setenv("ARUBA_SSH_USERNAME", "test-user")
+    monkeypatch.setattr(
+        checker.getpass, "getpass", lambda *_: pytest.fail("password prompt")
+    )
+    _, switches = checker.validate_config(config)
+    username, key = checker.get_switch_credentials(
+        switches[0], tmp_path / "config.toml"
+    )
+    assert username == "test-user"
+    assert (
+        key.key.public_key().public_numbers()
+        == ssh_rsa_key.public_key().public_numbers()
+    )
+    with checker.snapshot_known_hosts(switch) as snapshot:
+        params = checker.get_device_parameters(switch, username, key, snapshot)
+        assert params["pkey"] is key
+        assert params["use_keys"] is params["allow_agent"] is False
+        assert not {"passphrase", "key_file", "password", "secret"} & params.keys()
+        with pytest.raises(ValueError, match="private key is required"):
+            checker.get_device_parameters(switch, username, "wrong-method", snapshot)
+
+
+@pytest.fixture
+def key_switch(monkeypatch):
+    monkeypatch.setenv("ARUBA_SSH_PASSWORD", "unused-test-password")
+    monkeypatch.setattr(
+        checker.getpass, "getpass", lambda *_: pytest.fail("password prompt")
+    )
+    return {"name": "test", "username": "test", "private_key_file": "key"}
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing", "could not be read"),
+        ("unreadable", "could not be read"),
+        ("directory", "regular file"),
+        ("symlink", "symbolic link"),
+        ("unsafe-mode", "group-writable"),
+    ],
+)
+def test_key_file_open_fails_closed(tmp_path, monkeypatch, key_switch, case, message):
+    path = tmp_path / "key"
+    if case == "directory":
+        path.mkdir()
+    elif case == "symlink":
+        path.symlink_to(tmp_path / "target")
+    elif case == "unsafe-mode":
+        path.touch()
+        path.chmod(0o620)
+    elif case == "unreadable":
+        path.touch()
+
+        def deny_open(*args, **kwargs):
+            raise PermissionError
+
+        monkeypatch.setattr(os, "open", deny_open)
+    with pytest.raises(ValueError, match=message):
+        checker.get_switch_credentials(key_switch, tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (b"", "one armored private key"),
+        (b"synthetic-private-material", "one armored private key"),
+        (b"x" * (checker.MAX_SSH_PRIVATE_KEY_BYTES + 1), "exceeds"),
+    ],
+    ids=["empty", "malformed", "over-limit"],
+)
+def test_invalid_key_contents(tmp_path, key_switch, data, message, caplog):
+    (tmp_path / "key").write_bytes(data)
+    with pytest.raises(ValueError, match=message) as error:
+        checker.get_switch_credentials(key_switch, tmp_path / "config.toml")
+    assert "synthetic-private-material" not in str(error.value) + caplog.text
+
+
+def test_ambiguous_key_file(tmp_path, key_switch, ssh_rsa_key):
+    key = ssh_rsa_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    )
+    (tmp_path / "key").write_bytes(key + key)
+    with pytest.raises(ValueError, match="one armored private key"):
+        checker.get_switch_credentials(key_switch, tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize("kind", ["ec", "small-rsa"])
+def test_unsupported_ssh_signing_key(tmp_path, key_switch, kind):
+    key = (
+        ec.generate_private_key(ec.SECP256R1())
+        if kind == "ec"
+        else rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    )
+    (tmp_path / "key").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    with pytest.raises(ValueError, match="RSA private key of at least 2048 bits"):
+        checker.get_switch_credentials(key_switch, tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize(
+    ("configured", "phrase", "message"),
+    [
+        (False, None, "decoded or decrypted"),
+        (True, None, "could not be read"),
+        (True, b"wrong-synthetic-phrase", "decoded or decrypted"),
+        (True, b"synthetic-passphrase\nextra", "exactly one line"),
+    ],
+)
+def test_encrypted_key_requires_correct_passphrase(
+    tmp_path, key_switch, ssh_rsa_key, caplog, configured, phrase, message
+):
+    pem = ssh_rsa_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.BestAvailableEncryption(b"synthetic-passphrase"),
+    )
+    (tmp_path / "key").write_bytes(pem)
+    if configured:
+        key_switch["private_key_passphrase_file"] = "phrase"
+    if phrase is not None:
+        (tmp_path / "phrase").write_bytes(phrase)
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(ValueError, match=message) as error:
+        checker.get_switch_credentials(key_switch, tmp_path / "config.toml")
+    diagnostic = str(error.value) + caplog.text
+    for value in (
+        "synthetic-passphrase",
+        "wrong-synthetic-phrase",
+        pem.splitlines()[1].decode(),
+    ):
+        assert value not in diagnostic
+
+
 def test_device_parameters_require_dedicated_strict_known_hosts():
     switch = make_config()["switches"][0]
 
@@ -999,8 +1196,9 @@ def test_extra_ssh_settings_cannot_disable_strict_verification():
     "connection_path",
     ["monitor", "preflight", "generate", "retrieve", "install"],
 )
+@pytest.mark.parametrize("use_key", [False, True])
 def test_every_aruba_connection_path_uses_common_device_parameters(
-    monkeypatch, connection_path
+    monkeypatch, connection_path, use_key, ssh_rsa_key
 ):
     calls = []
 
@@ -1012,8 +1210,12 @@ def test_every_aruba_connection_path_uses_common_device_parameters(
     monkeypatch.setattr(checker, "get_device_parameters", stop_at_device_parameters)
     switch = make_config()["switches"][0]
 
+    if use_key:
+        switch["private_key_file"] = "client-key"
+    credential = RSAKey(key=ssh_rsa_key) if use_key else "password"
+
     if connection_path == "monitor":
-        assert checker.check_switch(switch, "username", "password", 30) == "error"
+        assert checker.check_switch(switch, "username", credential, 30) == "error"
     else:
         expected_error = (
             "SSH operation failed before certificate installation was attempted"
@@ -1022,12 +1224,12 @@ def test_every_aruba_connection_path_uses_common_device_parameters(
         )
         with pytest.raises((RuntimeError, ValueError), match=expected_error):
             if connection_path == "preflight":
-                checker.renewal_preflight(switch, "username", "password")
+                checker.renewal_preflight(switch, "username", credential)
             elif connection_path == "generate":
                 checker.generate_csr(
                     switch,
                     "username",
-                    "password",
+                    credential,
                     "webcert2027",
                     make_csr_settings(),
                 )
@@ -1035,7 +1237,7 @@ def test_every_aruba_connection_path_uses_common_device_parameters(
                 checker.retrieve_csr(
                     switch,
                     "username",
-                    "password",
+                    credential,
                     "webcert2027",
                     make_csr_settings(),
                 )
@@ -1043,7 +1245,7 @@ def test_every_aruba_connection_path_uses_common_device_parameters(
                 checker.install_pending_certificate(
                     switch,
                     "username",
-                    "password",
+                    credential,
                     "webcert2027",
                     "unused certificate",
                     make_csr_settings(),
@@ -1052,7 +1254,7 @@ def test_every_aruba_connection_path_uses_common_device_parameters(
                     digest="sha256",
                 )
 
-    assert calls == [(switch, "username", "password")]
+    assert calls == [(switch, "username", credential)]
 
 
 def test_known_hosts_snapshot_size_boundary(tmp_path):
