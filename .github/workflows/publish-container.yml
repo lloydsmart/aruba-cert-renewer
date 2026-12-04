@@ -159,6 +159,7 @@ jobs:
       release_tag: ${{ steps.release.outputs.release_tag }}
     env:
       CANDIDATE_IMAGE: aruba-cert-renewer:release-candidate
+      DOCKER_DEFAULT_PLATFORM: linux/amd64
       IS_GITHUB_PRERELEASE: ${{ github.event.release.prerelease }}
       RELEASE_TAG: ${{ github.event.release.tag_name }}
 
@@ -254,17 +255,37 @@ jobs:
               --source-digest "$GITHUB_SHA" --source-ref "refs/tags/$PROMOTION_SOURCE" \
               --predicate-type "$predicate" --deny-self-hosted-runners
           done
-          docker pull "$image"
-          docker tag "$image" "$CANDIDATE_IMAGE"
+          docker pull --platform linux/amd64 "$image"
 
-      - name: Build and smoke-test release candidate
+      - name: Pin release candidate and prepare qualification archive
         env:
           ARUBA_CERT_RENEWER_ICON_REF: ${{ steps.commit.outputs.sha }}
-          ARUBA_CERT_RENEWER_TEST_EXISTING: ${{ needs.authorize.outputs.promotion_source != '' }}
-        run: tests/container-smoke.sh "$CANDIDATE_IMAGE"
+          PROMOTION_DIGEST: ${{ needs.authorize.outputs.promotion_digest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PROMOTION_DIGEST" ]]; then
+            origin=(--image "ghcr.io/lloydsmart/aruba-cert-renewer@$PROMOTION_DIGEST")
+          else
+            build_metadata="$RUNNER_TEMP/release-build.json"
+            build_archive="$RUNNER_TEMP/release-build.tar"
+            docker build --platform linux/amd64 --build-arg "UNRAID_ICON_REF=$ARUBA_CERT_RENEWER_ICON_REF" \
+              --tag "$CANDIDATE_IMAGE" --metadata-file "$build_metadata" \
+              --output "type=docker,dest=$build_archive" .
+            origin=(--build-metadata "$build_metadata" "$build_archive")
+          fi
+          python3 scripts/normalize_release_archive.py \
+            "${origin[@]}" "$RUNNER_TEMP/qualification.tar" >>"$GITHUB_ENV"
+
+      - name: Smoke-test pinned release candidate
+        env:
+          ARUBA_CERT_RENEWER_ICON_REF: ${{ steps.commit.outputs.sha }}
+          ARUBA_CERT_RENEWER_TEST_EXISTING: 'true'
+        run: tests/container-smoke.sh "$QUALIFICATION_IMAGE_ID"
 
       - name: Scan release candidate for vulnerabilities
-        run: ./scripts/scan-container.sh "$CANDIDATE_IMAGE" "$CONTAINER_UPSTREAM"
+        run: |
+          ./scripts/scan-container.sh "$QUALIFICATION_IMAGE_ID" "$CONTAINER_UPSTREAM" \
+            "$RUNNER_TEMP/qualification.tar" "$QUALIFICATION_ARCHIVE_SHA256"
 
       - name: Export verified release candidate
         shell: bash
@@ -272,11 +293,8 @@ jobs:
           set -euo pipefail
           handoff_directory="$RUNNER_TEMP/release-candidate"
           mkdir -- "$handoff_directory"
-          docker image save \
-            --output "$RUNNER_TEMP/docker-save.tar" \
-            "$CANDIDATE_IMAGE"
-          python3 scripts/normalize_release_archive.py \
-            "$RUNNER_TEMP/docker-save.tar" "$handoff_directory/release-candidate.tar"
+          printf '%s  %s\n' "$QUALIFICATION_ARCHIVE_SHA256" "$RUNNER_TEMP/qualification.tar" | sha256sum --check
+          mv -- "$RUNNER_TEMP/qualification.tar" "$handoff_directory/release-candidate.tar"
           printf '%s\n' \
             'source:' \
             '  name: aruba-cert-renewer' \
@@ -312,6 +330,8 @@ jobs:
             printf '%s\n' 'The generated release SBOM is missing or empty.' >&2
             exit 1
           fi
+          printf '%s  %s\n' "$QUALIFICATION_ARCHIVE_SHA256" \
+            "$RUNNER_TEMP/release-candidate/release-candidate.tar" | sha256sum --check
 
           python3 -I scripts/release_candidate.py \
             "$RUNNER_TEMP/release-candidate" release-sbom.spdx.json
@@ -988,6 +1008,8 @@ jobs:
                   if "sha256:" + hashlib.sha256(config_raw).hexdigest() != config_digest:
                       raise InvalidCandidate("archive config digest does not match its bytes")
                   config = json_value(config_raw, "archive image config", dict)
+                  if (config.get("os"), config.get("architecture"), config.get("variant", "")) != ("linux", "amd64", ""):
+                      raise InvalidCandidate("archive config must select linux/amd64")
                   rootfs = config.get("rootfs")
                   diff_ids = rootfs.get("diff_ids") if type(rootfs) is dict else None
                   if (type(rootfs) is not dict or rootfs.get("type") != "layers" or
@@ -1326,22 +1348,31 @@ jobs:
         run: |
           set -euo pipefail
           image_archive="$RUNNER_TEMP/release-candidate/release-candidate.tar"
-          docker image load --input "$image_archive"
-          docker image inspect "$CANDIDATE_IMAGE" >/dev/null
+          docker image load --platform linux/amd64 --input "$image_archive"
+          loaded_image_id=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_IMAGE")
+          [[ "$loaded_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          loaded_rootfs=$(docker image inspect --platform linux/amd64 --format \
+            '{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}} {{.RootFS.Type}} {{json .RootFS.Layers}}' \
+            "$loaded_image_id")
+          if [[ "$loaded_rootfs" != "linux/amd64 layers $CANDIDATE_LAYER_DIFF_IDS" ]]; then
+            printf '%s\n' 'Loaded image platform or ordered layer diff IDs do not match the candidate.' >&2
+            exit 1
+          fi
           expected_source='https://github.com/lloydsmart/aruba-cert-renewer'
           expected_icon="https://raw.githubusercontent.com/lloydsmart/aruba-cert-renewer/$COMMIT_SHA/assets/icon.png"
           source_label=$(docker image inspect --format \
-            '{{index .Config.Labels "org.opencontainers.image.source"}}' "$CANDIDATE_IMAGE")
+            '{{index .Config.Labels "org.opencontainers.image.source"}}' "$loaded_image_id")
           license_label=$(docker image inspect --format \
-            '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$CANDIDATE_IMAGE")
+            '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$loaded_image_id")
           icon_label=$(docker image inspect --format \
-            '{{index .Config.Labels "net.unraid.docker.icon"}}' "$CANDIDATE_IMAGE")
+            '{{index .Config.Labels "net.unraid.docker.icon"}}' "$loaded_image_id")
           if [[ "$source_label" != "$expected_source" || \
                 "$license_label" != 'GPL-3.0-only' || \
                 "$icon_label" != "$expected_icon" ]]; then
             printf '%s\n' 'Loaded candidate image identity labels are invalid.' >&2
             exit 1
           fi
+          printf 'LOADED_IMAGE_ID=%s\n' "$loaded_image_id" >>"$GITHUB_ENV"
 
       - name: Log in to GHCR
         id: login
@@ -1421,7 +1452,7 @@ jobs:
           }
 
           verify_digest_identity() {
-            local digest=$1 raw raw_size actual pulled_id pulled_diff_ids
+            local digest=$1 raw raw_size actual pulled
             raw=$(mktemp "$RUNNER_TEMP/registry-manifest.XXXXXX")
             docker buildx imagetools inspect "$IMAGE_NAME@$digest" --raw >"$raw"
             raw_size=$(stat -c '%s' "$raw")
@@ -1520,40 +1551,57 @@ jobs:
               print(f"Registry manifest identity is invalid: {error}", file=sys.stderr)
               raise SystemExit(1)
           PY
-            docker pull "$IMAGE_NAME@$digest"
-            pulled_id=$(docker image inspect --format '{{.Id}}' "$IMAGE_NAME@$digest")
-            if [[ "$pulled_id" != "$TESTED_CONFIG_DIGEST" ]]; then
-              printf 'Pulled registry content has config %s; expected candidate config %s.\n' \
-                "$pulled_id" "$TESTED_CONFIG_DIGEST" >&2
-              return 1
-            fi
-            pulled_diff_ids=$(docker image inspect --format \
-              '{{json .RootFS.Layers}}' "$IMAGE_NAME@$digest")
-            python3 -I - "$CANDIDATE_LAYER_DIFF_IDS" "$pulled_diff_ids" <<'PY'
+            docker pull --platform linux/amd64 "$IMAGE_NAME@$digest"
+            pulled=$(mktemp "$RUNNER_TEMP/pulled-image.XXXXXX")
+            docker image inspect --platform linux/amd64 --format '{{json .}}' "$IMAGE_NAME@$digest" >"$pulled"
+            python3 -I - "$pulled" "$digest" "$raw" <<'PY'
           import json
-          import re
+          import os
           import sys
+          from pathlib import Path
 
-          def reject_number(value):
-              raise ValueError(f"unsupported JSON number: {value}")
+          def reject_duplicate(pairs):
+              value = {}
+              for key, item in pairs:
+                  if key in value:
+                      raise ValueError(f"duplicate JSON key: {key}")
+                  value[key] = item
+              return value
 
           try:
-              expected = json.loads(
-                  sys.argv[1], parse_float=reject_number, parse_constant=reject_number,
-              )
-              actual = json.loads(
-                  sys.argv[2], parse_float=reject_number, parse_constant=reject_number,
-              )
-              for name, value in (("candidate", expected), ("pulled", actual)):
-                  if (type(value) is not list or not value or len(value) > 128 or
-                          any(type(item) is not str or
-                              re.fullmatch(r"sha256:[0-9a-f]{64}", item) is None
-                              for item in value)):
-                      raise ValueError(f"{name} layer diff IDs are invalid")
-              if actual != expected:
+              path = Path(sys.argv[1])
+              if not 0 < path.stat().st_size <= 4 * 1024 * 1024:
+                  raise ValueError("Docker inspection exceeds its size bound")
+              image = json.loads(path.read_bytes(), object_pairs_hook=reject_duplicate)
+              if type(image) is not dict or (
+                  image.get("Os"), image.get("Architecture"), image.get("Variant", "")
+              ) != ("linux", "amd64", ""):
+                  raise ValueError("pulled image must select linux/amd64")
+              # With a target descriptor, Docker's ID is a manifest identity.
+              # Without one, the classic store's ID is a config identity.
+              descriptor = image.get("Descriptor")
+              manifest = Path(sys.argv[3]).read_bytes()
+              if descriptor is None:
+                  if image.get("Id") != os.environ["TESTED_CONFIG_DIGEST"]:
+                      raise ValueError("classic image config digest does not match the candidate")
+              elif (
+                  type(descriptor) is not dict
+                  or descriptor.get("digest") != sys.argv[2]
+                  or descriptor.get("mediaType") != json.loads(manifest)["mediaType"]
+                  or descriptor.get("size") != len(manifest)
+                  or image.get("Id") != descriptor["digest"]
+              ):
+                  raise ValueError("Docker target descriptor does not match the verified registry manifest")
+              rootfs = image.get("RootFS")
+              expected = json.loads(os.environ["CANDIDATE_LAYER_DIFF_IDS"])
+              if (
+                  type(rootfs) is not dict
+                  or rootfs.get("Type") != "layers"
+                  or rootfs.get("Layers") != expected
+              ):
                   raise ValueError("ordered layer diff IDs do not match the candidate")
-          except (json.JSONDecodeError, ValueError) as error:
-              print(f"Pulled registry rootfs identity is invalid: {error}", file=sys.stderr)
+          except (OSError, ValueError) as error:
+              print(f"Pulled registry image identity is invalid: {error}", file=sys.stderr)
               raise SystemExit(1)
           PY
           }
@@ -1588,7 +1636,7 @@ jobs:
             source_origin=reused
             printf 'Immutable stage complete: both aliases already identify %s.\n' "$selected_digest"
           elif [[ "$version_state" == absent && "$source_state" == absent ]]; then
-            docker image tag "$CANDIDATE_IMAGE" "$version_ref"
+            docker image tag "$LOADED_IMAGE_ID" "$version_ref"
             publication_state="Mutation attempted; the remote outcome of version alias $version_ref is not established."
             docker push "$version_ref"
             read -r version_state selected_digest < <(inspect_alias "$version_ref")

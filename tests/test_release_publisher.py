@@ -20,8 +20,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/publish-container.yml"
+CONTAINER_CI = ROOT / ".github/workflows/test-container.yml"
 sys.path.insert(0, str(ROOT / "scripts"))
 candidate = importlib.import_module("release_candidate")
+normalizer = importlib.import_module("normalize_release_archive")
 
 
 def workflow_candidate_image(job: str) -> str:
@@ -122,14 +124,19 @@ def write_classic_archive(
     path: Path,
     marker: bytes = b"candidate layer",
     *,
-    reference: str | list[str] = BUILDER_CANDIDATE_IMAGE,
+    reference: str | list[str] | None = BUILDER_CANDIDATE_IMAGE,
+    architecture: str = "amd64",
     pax_metadata: bool = False,
 ) -> None:
     repo_tags = [reference] if isinstance(reference, str) else reference
     layer_digest = hashlib.sha256(marker).hexdigest()
     layer_path = f"{layer_digest}/layer.tar"
     config = json.dumps(
-        {"rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_digest}"]}},
+        {
+            "os": "linux",
+            "architecture": architecture,
+            "rootfs": {"type": "layers", "diff_ids": [f"sha256:{layer_digest}"]},
+        },
         separators=(",", ":"),
     ).encode()
     config_path = hashlib.sha256(config).hexdigest() + ".json"
@@ -162,7 +169,9 @@ def write_oci_archive(
     *,
     compressed_layer: bytes | None = None,
     duplicate_index: bool = False,
-    reference: str | list[str] = BUILDER_CANDIDATE_IMAGE,
+    nested_attestation_index: bool = False,
+    reference: str | list[str] | None = BUILDER_CANDIDATE_IMAGE,
+    architecture: str = "amd64",
 ) -> None:
     repo_tags = [reference] if isinstance(reference, str) else reference
     compressed = (
@@ -171,7 +180,11 @@ def write_oci_archive(
     diff_id = "sha256:" + hashlib.sha256(marker).hexdigest()
     layer_digest = "sha256:" + hashlib.sha256(compressed).hexdigest()
     config = json.dumps(
-        {"rootfs": {"type": "layers", "diff_ids": [diff_id]}},
+        {
+            "os": "linux",
+            "architecture": architecture,
+            "rootfs": {"type": "layers", "diff_ids": [diff_id]},
+        },
         separators=(",", ":"),
     ).encode()
     config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
@@ -200,6 +213,45 @@ def write_oci_archive(
         "digest": manifest_digest,
         "size": len(image_manifest),
     }
+    extra_files = {}
+    if nested_attestation_index:
+        attestation = json.dumps(
+            {"schemaVersion": 2, "mediaType": descriptor["mediaType"]},
+            separators=(",", ":"),
+        ).encode()
+        attestation_digest = "sha256:" + hashlib.sha256(attestation).hexdigest()
+        image_index = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        **descriptor,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    },
+                    {
+                        "mediaType": descriptor["mediaType"],
+                        "digest": attestation_digest,
+                        "size": len(attestation),
+                        "platform": {"os": "unknown", "architecture": "unknown"},
+                        "annotations": {
+                            "vnd.docker.reference.type": "attestation-manifest"
+                        },
+                    },
+                ],
+            },
+            separators=(",", ":"),
+        ).encode()
+        image_index_digest = "sha256:" + hashlib.sha256(image_index).hexdigest()
+        extra_files = {
+            "blobs/sha256/" + attestation_digest.removeprefix("sha256:"): attestation,
+            "blobs/sha256/" + image_index_digest.removeprefix("sha256:"): image_index,
+        }
+        descriptor = {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": image_index_digest,
+            "size": len(image_index),
+        }
     index = json.dumps(
         {
             "schemaVersion": 2,
@@ -225,6 +277,7 @@ def write_oci_archive(
         "index.json": index,
         "manifest.json": docker_manifest,
         "oci-layout": b'{"imageLayoutVersion":"1.0.0"}',
+        **extra_files,
     }
     with tarfile.open(path, "w") as archive:
         for name, raw in files.items():
@@ -518,6 +571,9 @@ def handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "IMAGE_NAME": "ghcr.io/lloydsmart/aruba-cert-renewer",
         "CANDIDATE_IMAGE": PUBLISHER_CANDIDATE_IMAGE,
         "TESTED_CONFIG_DIGEST": identity["config_digest"],
+        "CANDIDATE_LAYER_DIFF_IDS": json.dumps(
+            identity["layer_diff_ids"], separators=(",", ":")
+        ),
         "GITHUB_ENV": str(tmp_path / "github-env"),
         "IS_GITHUB_PRERELEASE": "false",
         "PUBLISH_LATEST": "true",
@@ -576,14 +632,291 @@ def test_builder_and_publisher_use_the_same_candidate_reference() -> None:
     assert expected == candidate.EXPECTED_CANDIDATE_IMAGE
     workflow = WORKFLOW.read_text()
     verify_job = workflow.split("  verify:\n", 1)[1].split("\n  publish:\n", 1)[0]
-    assert 'run: tests/container-smoke.sh "$CANDIDATE_IMAGE"' in verify_job
-    assert '"$CANDIDATE_IMAGE"' in workflow_step("Export verified release candidate")
-    assert 'docker image inspect "$CANDIDATE_IMAGE"' in workflow_step(
-        "Load and inspect validated candidate"
-    )
-    assert 'docker image tag "$CANDIDATE_IMAGE"' in workflow_step(
+    assert 'run: tests/container-smoke.sh "$QUALIFICATION_IMAGE_ID"' in verify_job
+    assert "DOCKER_DEFAULT_PLATFORM: linux/amd64" in verify_job
+    prepare = workflow_step("Pin release candidate and prepare qualification archive")
+    assert '--tag "$CANDIDATE_IMAGE" --metadata-file' in prepare
+    assert '--output "type=docker,dest=$build_archive"' in prepare
+    assert 'origin=(--build-metadata "$build_metadata" "$build_archive")' in prepare
+    assert "renewer@$PROMOTION_DIGEST" in prepare
+    assert 'docker image tag "$LOADED_IMAGE_ID"' in workflow_step(
         "Promote immutable release aliases"
     )
+
+
+def test_container_ci_checks_platform_export_without_publication() -> None:
+    workflow = CONTAINER_CI.read_text()
+    assert "DOCKER_DEFAULT_PLATFORM: linux/amd64" in workflow
+    assert "scripts/normalize_release_archive.py" in workflow
+    assert 'tests/container-smoke.sh "$QUALIFICATION_IMAGE_ID"' in workflow
+    assert (
+        '"$RUNNER_TEMP/qualification.tar" "$QUALIFICATION_ARCHIVE_SHA256"' in workflow
+    )
+
+
+def test_docker29_nested_attestation_index_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "docker-save.tar"
+    destination = tmp_path / "release-candidate.tar"
+    write_oci_archive(source, nested_attestation_index=True)
+    with tarfile.open(source) as archive:
+        outer = json.load(archive.extractfile("index.json"))
+        assert len(outer["manifests"]) == 1
+        descriptor = outer["manifests"][0]
+        assert descriptor["mediaType"] == "application/vnd.oci.image.index.v1+json"
+        inner = json.load(
+            archive.extractfile(
+                "blobs/sha256/" + descriptor["digest"].removeprefix("sha256:")
+            )
+        )
+        assert [item["platform"]["architecture"] for item in inner["manifests"]] == [
+            "amd64",
+            "unknown",
+        ]
+    with pytest.raises(
+        candidate.CandidateError, match="does not select one image manifest"
+    ):
+        normalizer.normalize(source, destination, [LAYER_DIFF_ID])
+    assert not destination.exists()
+
+
+def test_platform_selected_export_preserves_tested_image_identity(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "docker-save.tar"
+    destination = tmp_path / "release-candidate.tar"
+    write_oci_archive(source)
+    identity = candidate.inspect_archive(source, allow_raw_oci=True)
+    normalizer.normalize(source, destination, identity["layer_diff_ids"])
+    assert (
+        candidate.inspect_archive(destination)["config_digest"]
+        == identity["config_digest"]
+    )
+
+
+@pytest.mark.parametrize("field", ["config digest", "ordered layer diff IDs"])
+def test_export_rejects_a_different_tested_image(tmp_path: Path, field: str) -> None:
+    source = tmp_path / "docker-save.tar"
+    destination = tmp_path / "release-candidate.tar"
+    write_oci_archive(source)
+    expected = candidate.inspect_archive(source)
+    with pytest.raises(candidate.CandidateError, match=f"{field} do(es)? not match"):
+        normalizer.normalize(
+            source,
+            destination,
+            [LAYER_DIFF_ID]
+            if field == "ordered layer diff IDs"
+            else expected["layer_diff_ids"],
+            expected_config_digest=CONFIG_ID,
+        )
+    assert not destination.exists()
+
+
+def write_build_artifacts(directory: Path):
+    archive = directory / "build.tar"
+    write_oci_archive(archive)
+    identity = candidate.inspect_archive(archive)
+    with tarfile.open(archive) as source:
+        descriptor = json.load(source.extractfile("index.json"))["manifests"][0]
+    metadata = directory / "build.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "containerimage.digest": identity["manifest_digest"],
+                "containerimage.config.digest": identity["config_digest"],
+                "containerimage.descriptor": descriptor,
+            }
+        )
+    )
+    return metadata, archive, identity, descriptor
+
+
+@pytest.mark.parametrize("store", ["legacy", "containerd"])
+@pytest.mark.parametrize("change", ["none", "wrong-platform", "substituted-tag"])
+def test_fresh_build_resolves_platform_and_pins_local_execution_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: str, change: str
+) -> None:
+    from test_release_candidate import write_oci_archive as write_raw_export
+
+    metadata, archive, identity, descriptor = write_build_artifacts(tmp_path)
+    config_digest = identity["config_digest"]
+    built_target = descriptor["digest"]
+    assert built_target != config_digest
+    raw = tmp_path / "raw.tar"
+    write_raw_export(raw, raw_layer=True, reference=None)
+    exported = candidate.inspect_archive(raw, allow_raw_oci=True, untagged_export=True)
+    assert exported["manifest_digest"] not in (built_target, config_digest)
+    assert exported["config_digest"] == config_digest
+
+    local_id = config_digest if store == "legacy" else built_target
+    selected = {
+        "Id": local_id,
+        "Os": "linux",
+        "Architecture": "amd64",
+        "RootFS": {"Type": "layers", "Layers": exported["layer_diff_ids"]},
+    }
+    if store == "containerd":
+        selected["Descriptor"] = descriptor.copy()
+
+    if change == "wrong-platform":
+        selected["Architecture"] = "arm64"
+    if change == "substituted-tag":
+        selected["Id"] = CONFIG_ID
+        if store == "containerd":
+            selected["Descriptor"]["digest"] = CONFIG_ID
+    calls = []
+
+    def inspect(args):
+        assert args == [
+            "docker",
+            "image",
+            "inspect",
+            "--platform",
+            "linux/amd64",
+            "--format",
+            "{{json .}}",
+            BUILDER_CANDIDATE_IMAGE,
+        ]
+        calls.append("inspect")
+        return json.dumps(selected).encode()
+
+    def run(args, *, check, stdout=None):
+        assert check
+        assert args[3:5] == ["--platform", "linux/amd64"]
+        calls.append(args[2])
+        if args[2] == "load":
+            assert args[5:] == ["--input", str(archive)]
+            assert stdout is sys.stderr
+        else:
+            assert args[2] == "save"
+            assert args[-1] == local_id
+            Path(args[-2]).write_bytes(raw.read_bytes())
+
+    monkeypatch.setattr(normalizer.subprocess, "check_output", inspect)
+    monkeypatch.setattr(normalizer.subprocess, "run", run)
+    output = tmp_path / "normalized.tar"
+    if change != "none":
+        diagnostic = (
+            "must select linux/amd64"
+            if change == "wrong-platform"
+            else "does not match"
+        )
+        with pytest.raises(candidate.CandidateError, match=diagnostic):
+            normalizer.export_build(metadata, archive, output)
+        assert calls == ["load", "inspect"]
+        assert not output.exists()
+        return
+
+    pinned, checksum = normalizer.export_build(metadata, archive, output)
+    assert calls == ["load", "inspect", "save"]
+    assert pinned == local_id
+    assert checksum == hashlib.sha256(output.read_bytes()).hexdigest()
+    normalized = candidate.inspect_archive(output)
+    assert normalized["config_digest"] == config_digest
+    assert normalized["layer_diff_ids"] == identity["layer_diff_ids"]
+
+
+@pytest.mark.parametrize(
+    "change, diagnostic",
+    [
+        ("missing-config", "valid config digest"),
+        ("malformed-config", "valid config digest"),
+        ("wrong-config", "archive config does not match"),
+        ("missing-target", "valid image target digest"),
+        ("malformed-target", "valid image target digest"),
+        ("missing-descriptor", "invalid or inconsistent image descriptor"),
+        ("inconsistent-target", "invalid or inconsistent image descriptor"),
+        ("inconsistent-size", "archive image descriptor does not match"),
+        ("contradictory-config", "descriptor disagrees"),
+        ("wrong-platform", "descriptor must select linux/amd64"),
+    ],
+)
+def test_no_image_loaded_with_invalid_build_metadata(
+    tmp_path, monkeypatch, change, diagnostic
+):
+    metadata, archive, _, _ = write_build_artifacts(tmp_path)
+    value = json.loads(metadata.read_text())
+    if change == "missing-config":
+        del value["containerimage.config.digest"]
+    elif change == "malformed-config":
+        value["containerimage.config.digest"] = ""
+    elif change == "wrong-config":
+        value["containerimage.config.digest"] = CONFIG_ID
+    elif change == "missing-target":
+        del value["containerimage.digest"]
+    elif change == "malformed-target":
+        value["containerimage.digest"] = None
+    elif change == "missing-descriptor":
+        del value["containerimage.descriptor"]
+    elif change == "inconsistent-target":
+        value["containerimage.descriptor"]["digest"] = CONFIG_ID
+    elif change == "inconsistent-size":
+        value["containerimage.descriptor"]["size"] += 1
+    elif change == "contradictory-config":
+        value["containerimage.descriptor"]["annotations"] = {"config.digest": CONFIG_ID}
+    elif change == "wrong-platform":
+        value["containerimage.descriptor"]["platform"] = {
+            "os": "linux",
+            "architecture": "arm64",
+        }
+    metadata.write_text(json.dumps(value))
+    monkeypatch.setattr(
+        normalizer.subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("invalid build was loaded"),
+    )
+    output = tmp_path / "candidate.tar"
+    with pytest.raises(candidate.CandidateError, match=diagnostic):
+        normalizer.export_build(metadata, archive, output)
+    assert not output.exists()
+
+
+def test_candidate_retargeted_by_local_id_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        normalizer.subprocess, "check_output", lambda *args, **kwargs: CONFIG_ID + "\n"
+    )
+    with pytest.raises(
+        candidate.CandidateError, match="requested image ID does not match"
+    ):
+        normalizer.export(LAYER_DIFF_ID, tmp_path / "candidate.tar")
+
+
+def test_archive_replaced_after_scanning_is_rejected(tmp_path: Path) -> None:
+    archive = tmp_path / "qualification.tar"
+    write_classic_archive(archive)
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    write_classic_archive(archive, b"replacement layer")
+    result = run_step(
+        "Export verified release candidate",
+        {
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "QUALIFICATION_ARCHIVE_SHA256": checksum,
+        },
+        tmp_path,
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "release-candidate" / candidate.ARCHIVE_NAME).exists()
+
+
+@pytest.mark.parametrize("archive_format", ["classic", "oci"])
+def test_both_archive_validators_reject_unexpected_platform(handoff, archive_format):
+    directory, environment = handoff
+    archive = directory / candidate.ARCHIVE_NAME
+    writer = write_classic_archive if archive_format == "classic" else write_oci_archive
+    writer(archive, architecture="arm64")
+    with pytest.raises(candidate.CandidateError, match="must select linux/amd64"):
+        candidate.inspect_archive(archive)
+    manifest_path = directory / candidate.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text())
+    refresh_file_record(manifest, directory, "archive")
+    rewrite_manifest(manifest_path, manifest)
+    result = run_step(
+        "Validate candidate handoff independently", environment, Path("/tmp")
+    )
+    assert result.returncode != 0
+    assert b"archive config must select linux/amd64" in result.stderr
 
 
 @pytest.mark.parametrize("archive_format", ["classic", "hybrid"])
@@ -996,7 +1329,8 @@ if args[:2] == ["image", "inspect"]:
     reference = args[-1]
     tags_path = Path(os.environ["LOADED_TAGS_FILE"])
     tags = json.loads(tags_path.read_text()) if tags_path.exists() else []
-    if reference not in tags:
+    local_id = os.environ.get("LOADED_IMAGE_ID", os.environ["TESTED_CONFIG_DIGEST"])
+    if reference not in [*tags, local_id]:
         print("No such image: " + reference, file=sys.stderr)
         sys.exit(1)
     if "--format" not in args:
@@ -1004,7 +1338,9 @@ if args[:2] == ["image", "inspect"]:
         sys.exit(0)
     formatting = args[args.index("--format") + 1]
     if formatting == "{{.Id}}":
-        print(os.environ.get("LOADED_IMAGE_ID", os.environ["TESTED_CONFIG_DIGEST"]))
+        print(local_id)
+    elif ".RootFS.Type" in formatting:
+        print(os.environ.get("LOADED_PLATFORM", "linux/amd64"), "layers", os.environ["CANDIDATE_LAYER_DIFF_IDS"])
     elif "org.opencontainers.image.source" in formatting:
         print(os.environ.get("SOURCE_LABEL", "https://github.com/lloydsmart/aruba-cert-renewer"))
     elif "org.opencontainers.image.licenses" in formatting:
@@ -1062,7 +1398,7 @@ def test_manifest_backed_load_uses_only_the_archived_builder_reference(
     assert commands <= {("image", "load"), ("image", "inspect")}
 
 
-@pytest.mark.parametrize("damage", ["none", "source", "license", "icon"])
+@pytest.mark.parametrize("damage", ["none", "source", "license", "icon", "platform"])
 def test_loaded_image_identity_is_checked_before_login(
     handoff, tmp_path: Path, damage: str
 ) -> None:
@@ -1082,6 +1418,7 @@ def test_loaded_image_identity_is_checked_before_login(
         "source": ("SOURCE_LABEL", "https://example.invalid/repository"),
         "license": ("LICENSE_LABEL", "UNKNOWN"),
         "icon": ("ICON_LABEL", "https://example.invalid/icon.png"),
+        "platform": ("LOADED_PLATFORM", "linux/arm64"),
     }.get(damage)
     if changed:
         environment[changed[0]] = changed[1]
@@ -1119,6 +1456,8 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
             sys.exit(1)
         override = state.get("raw_overrides", {}).get(digest)
         if override is not None:
+            state.setdefault("observed_raw", {})[digest] = override
+            state_path.write_text(json.dumps(state))
             sys.stdout.write(override)
             sys.exit(0)
         config_digest = state.get("config_digests", {}).get(
@@ -1142,6 +1481,8 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
             separators=(",", ":"),
         )
         if "--raw" in args:
+            state.setdefault("observed_raw", {})[digest] = manifest
+            state_path.write_text(json.dumps(state))
             sys.stdout.write(manifest)
         else:
             print("Name: synthetic")
@@ -1159,36 +1500,41 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
     print("Name: synthetic")
     print("Digest: " + digest)
 elif args[0] == "pull":
-    digest = args[1].rsplit("@", 1)[1]
+    assert args[1:3] == ["--platform", "linux/amd64"]
+    digest = args[-1].rsplit("@", 1)[1]
     if state.get("pull_failures", {}).get(digest):
         print(state["pull_failures"][digest], file=sys.stderr)
         sys.exit(1)
 elif args[:2] == ["image", "inspect"]:
-    if "--format" in args:
-        digest = args[-1].rsplit("@", 1)[-1]
-        requested_format = args[args.index("--format") + 1]
-        if requested_format == "{{.Id}}":
-            print(state.get("pulled_config_digests", {}).get(
-                digest, os.environ["TESTED_CONFIG_DIGEST"]
-            ))
-        elif requested_format == "{{json .RootFS.Layers}}":
-            failure = state.get("rootfs_inspect_failures", {}).get(digest)
-            if failure:
-                print(failure, file=sys.stderr)
-                sys.exit(1)
-            override = state.get("rootfs_inspect_outputs", {}).get(digest)
-            if override is not None:
-                print(override)
-            else:
-                layers = state.get("pulled_rootfs_diff_ids", {}).get(
-                    digest, json.loads(os.environ["CANDIDATE_LAYER_DIFF_IDS"])
-                )
-                print(json.dumps(layers, separators=(",", ":")))
-        else:
-            print("unexpected image inspect format: " + requested_format, file=sys.stderr)
-            sys.exit(97)
+    assert args[2:6] == ["--platform", "linux/amd64", "--format", "{{json .}}"]
+    digest = args[-1].rsplit("@", 1)[-1]
+    failure = state.get("rootfs_inspect_failures", {}).get(digest)
+    if failure:
+        print(failure, file=sys.stderr)
+        sys.exit(1)
+    override = state.get("rootfs_inspect_outputs", {}).get(digest)
+    if override is not None:
+        print(override)
+        sys.exit(0)
+    rootfs = state.get("pulled_rootfs_diff_ids", {}).get(
+        digest, json.loads(os.environ["CANDIDATE_LAYER_DIFF_IDS"])
+    )
+    inspection = {
+        "Os": "linux",
+        "Architecture": state.get("pulled_architecture", "amd64"),
+        "RootFS": {"Type": "layers", "Layers": rootfs},
+    }
+    if os.environ["DOCKER_STORE"] == "containerd":
+        raw = state["observed_raw"][digest]
+        inspection["Descriptor"] = {
+            "digest": state.get("descriptor_digest", digest),
+            "mediaType": json.loads(raw)["mediaType"],
+            "size": len(raw.encode()),
+        }
+        inspection["Id"] = state.get("pulled_id", digest)
     else:
-        print("{}")
+        inspection["Id"] = state.get("pulled_id", os.environ["TESTED_CONFIG_DIGEST"])
+    print(json.dumps(inspection))
 elif args[:2] == ["image", "tag"]:
     pass
 elif args[0] == "push":
@@ -1257,14 +1603,17 @@ def registry_environment(tmp_path: Path, aliases: dict[str, str]):
         "ARCHIVE_MANIFEST_DIGEST": "",
         "CANDIDATE_LAYER_DIFF_IDS": json.dumps([LAYER_DIFF_ID]),
         "CANDIDATE_IMAGE": PUBLISHER_CANDIDATE_IMAGE,
+        "LOADED_IMAGE_ID": "sha256:" + "9" * 64,
+        "DOCKER_STORE": "containerd",
     }
     return environment, state_path, digest, output
 
 
 @pytest.mark.parametrize("archive_format", ["classic", "hybrid"])
+@pytest.mark.parametrize("store", ["legacy", "containerd"])
 @pytest.mark.parametrize("existing", ["none", "both", "version", "source"])
 def test_immutable_alias_matrix_and_exact_digest_copy(
-    tmp_path: Path, existing: str, archive_format: str
+    tmp_path: Path, existing: str, archive_format: str, store: str
 ) -> None:
     image = "ghcr.io/lloydsmart/aruba-cert-renewer"
     version = f"{image}:v1.2.3"
@@ -1276,6 +1625,7 @@ def test_immutable_alias_matrix_and_exact_digest_copy(
     if existing in {"both", "source"}:
         aliases[source] = digest
     environment, state_path, _, output = registry_environment(tmp_path, aliases)
+    environment["DOCKER_STORE"] = store
     if archive_format == "hybrid":
         environment["ARCHIVE_MANIFEST_DIGEST"] = digest
     result = run_step("Promote immutable release aliases", environment, Path("/tmp"))
@@ -1284,6 +1634,7 @@ def test_immutable_alias_matrix_and_exact_digest_copy(
     assert state["aliases"] == {version: digest, source: digest}
     trace = (tmp_path / "docker-trace").read_text()
     if existing == "none":
+        assert f"image tag {environment['LOADED_IMAGE_ID']} {version}" in trace
         assert f"push {version}" in trace
         assert f"--tag {source} {image}@{digest}" in trace
     elif existing == "both":
@@ -1324,21 +1675,57 @@ def test_existing_alias_digest_conflict_fails_without_mutation(tmp_path: Path) -
     assert "imagetools create" not in trace
 
 
+@pytest.mark.parametrize(
+    "store,damage,diagnostic",
+    [
+        ("legacy", "other_identity_type", b"classic image config digest"),
+        ("containerd", "other_identity_type", b"target descriptor"),
+        ("containerd", "descriptor_digest", b"target descriptor"),
+        ("legacy", "pulled_architecture", b"must select linux/amd64"),
+        ("containerd", "pulled_architecture", b"must select linux/amd64"),
+    ],
+)
+def test_pulled_identity_type_and_platform_are_enforced(
+    tmp_path: Path, store: str, damage: str, diagnostic: bytes
+) -> None:
+    version = "ghcr.io/lloydsmart/aruba-cert-renewer:v1.2.3"
+    digest = registry_digest()
+    environment, state_path, _, output = registry_environment(
+        tmp_path, {version: digest}
+    )
+    environment["DOCKER_STORE"] = store
+    state = json.loads(state_path.read_text())
+    if damage == "other_identity_type":
+        state["pulled_id"] = digest if store == "legacy" else CONFIG_ID
+    elif damage == "descriptor_digest":
+        state[damage] = CONFIG_ID
+    else:
+        state[damage] = "arm64"
+    state_path.write_text(json.dumps(state))
+    result = run_step("Promote immutable release aliases", environment, Path("/tmp"))
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+    assert json.loads(state_path.read_text())["aliases"] == {version: digest}
+    assert not output.exists()
+
+
 def test_existing_same_digest_wrong_config_fails_without_mutation(
     tmp_path: Path,
 ) -> None:
     image = "ghcr.io/lloydsmart/aruba-cert-renewer"
-    digest = registry_digest()
+    wrong_config = "sha256:" + "e" * 64
+    digest = registry_digest(wrong_config)
     aliases = {
         f"{image}:v1.2.3": digest,
         f"{image}:sha-{SOURCE}": digest,
     }
     environment, state_path, _, _ = registry_environment(tmp_path, aliases)
     state = json.loads(state_path.read_text())
-    state["config_digests"][digest] = "sha256:" + "e" * 64
+    state["config_digests"][digest] = wrong_config
     state_path.write_text(json.dumps(state))
     result = run_step("Promote immutable release aliases", environment, Path("/tmp"))
     assert result.returncode != 0
+    assert b"config digest does not match the candidate" in result.stderr
     assert json.loads(state_path.read_text())["aliases"] == aliases
     trace = (tmp_path / "docker-trace").read_text()
     assert " push " not in f" {trace}"
@@ -1369,7 +1756,7 @@ def test_classic_registry_content_failure_blocks_alias_copy_and_attestation(
     assert result.returncode != 0
     assert json.loads(state_path.read_text())["aliases"] == {version: digest}
     trace = (tmp_path / "docker-trace").read_text()
-    assert f"pull {image}@{digest}" in trace
+    assert f"pull --platform linux/amd64 {image}@{digest}" in trace
     assert "imagetools create" not in trace
     assert not output.exists()
 
@@ -1392,9 +1779,10 @@ def test_same_config_with_unrelated_rootfs_blocks_alias_copy_and_attestation(
     assert result.returncode != 0
     assert json.loads(state_path.read_text())["aliases"] == {version: digest}
     trace = (tmp_path / "docker-trace").read_text()
-    assert f"pull {image}@{digest}" in trace
+    assert f"pull --platform linux/amd64 {image}@{digest}" in trace
     assert (
-        f"image inspect --format {{{{json .RootFS.Layers}}}} {image}@{digest}" in trace
+        f"image inspect --platform linux/amd64 --format {{{{json .}}}} {image}@{digest}"
+        in trace
     )
     assert "imagetools create" not in trace
     assert not output.exists()
@@ -1720,12 +2108,16 @@ def test_latest_is_a_final_exact_digest_copy_after_both_attestations() -> None:
     assert "consumer" not in publish.lower()
 
 
-def test_stable_promotion_copies_only_the_signed_digest(tmp_path: Path) -> None:
+@pytest.mark.parametrize("store", ["legacy", "containerd"])
+def test_stable_promotion_copies_only_the_signed_digest(
+    tmp_path: Path, store: str
+) -> None:
     image = "ghcr.io/lloydsmart/aruba-cert-renewer"
     source = f"{image}:sha-{SOURCE}"
     digest = registry_digest()
     environment, state_path, _, _ = registry_environment(tmp_path, {source: digest})
     environment["PROMOTION_DIGEST"] = digest
+    environment["DOCKER_STORE"] = store
     result = run_step("Promote immutable release aliases", environment, Path("/tmp"))
     assert result.returncode == 0, result.stderr
     assert json.loads(state_path.read_text())["aliases"][f"{image}:v1.2.3"] == digest

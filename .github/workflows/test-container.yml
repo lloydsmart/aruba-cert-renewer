@@ -24,6 +24,8 @@ on:
       - 'requirements.txt'
       - 'src/**'
       - 'scripts/scan-container.sh'
+      - 'scripts/normalize_release_archive.py'
+      - 'scripts/release_candidate.py'
       - 'scripts/compare_container_vulnerabilities.py'
       - 'tests/test_compare_container_vulnerabilities.py'
       - 'tests/test_scan_container.py'
@@ -43,6 +45,8 @@ on:
       - 'requirements.txt'
       - 'src/**'
       - 'scripts/scan-container.sh'
+      - 'scripts/normalize_release_archive.py'
+      - 'scripts/release_candidate.py'
       - 'scripts/compare_container_vulnerabilities.py'
       - 'tests/test_compare_container_vulnerabilities.py'
       - 'tests/test_scan_container.py'
@@ -59,7 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      TEST_IMAGE: aruba-cert-renewer:test
+      TEST_IMAGE: aruba-cert-renewer:release-candidate
+      DOCKER_DEFAULT_PLATFORM: linux/amd64
 
     steps:
       - name: Checkout repository
@@ -80,11 +85,25 @@ jobs:
           docker pull "${upstreams[0]}"
           printf 'CONTAINER_UPSTREAM=%s\n' "${upstreams[0]}" >>"$GITHUB_ENV"
 
-      - name: Build and test container
-        run: tests/container-smoke.sh "$TEST_IMAGE"
+      - name: Build container and prepare release archive without publishing
+        run: |
+          set -euo pipefail
+          build_metadata="$RUNNER_TEMP/release-build.json"
+          build_archive="$RUNNER_TEMP/release-build.tar"
+          docker build --platform linux/amd64 --tag "$TEST_IMAGE" --metadata-file "$build_metadata" \
+            --output "type=docker,dest=$build_archive" .
+          python3 scripts/normalize_release_archive.py \
+            --build-metadata "$build_metadata" "$build_archive" "$RUNNER_TEMP/qualification.tar" >>"$GITHUB_ENV"
+
+      - name: Test pinned container
+        env:
+          ARUBA_CERT_RENEWER_TEST_EXISTING: 'true'
+        run: tests/container-smoke.sh "$QUALIFICATION_IMAGE_ID"
 
       - name: Scan tested container for vulnerabilities
-        run: ./scripts/scan-container.sh "$TEST_IMAGE" "$CONTAINER_UPSTREAM"
+        run: |
+          ./scripts/scan-container.sh "$QUALIFICATION_IMAGE_ID" "$CONTAINER_UPSTREAM" \
+            "$RUNNER_TEMP/qualification.tar" "$QUALIFICATION_ARCHIVE_SHA256"
 
   ci_result:
     name: Workflow result

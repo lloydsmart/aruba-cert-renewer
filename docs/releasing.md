@@ -72,6 +72,31 @@ revalidated and is the only input to Syft and the publisher. The publisher's
 existing archive, config and registry rootfs checks remain mandatory. An export
 manifest digest is never substituted for the registry manifest digest.
 
+Docker 29 with the containerd image store can retain a BuildKit attestation
+manifest alongside the runnable image. An unrestricted `docker image save` then
+exports a nested index, even though `manifest.json` names one runnable image.
+
+Fresh builds use BuildKit's Docker archive exporter because the default
+containerd exporter can omit the config digest from build metadata. The verifier
+requires both BuildKit digests and checks the archive's manifest descriptor and
+config before loading it. It resolves the loaded tag for `linux/amd64`.
+On the classic store the local ID must match the config digest. On containerd
+the local ID and target descriptor must match the BuildKit manifest. The
+verifier then saves by that immutable local ID and confirms the exported config
+digest, platform and ordered layer diff IDs before running smoke tests by ID.
+Docker can change layer encoding and produce a different manifest digest during
+that save. The registry provenance and SBOM attestations are generated during
+publication. Stable promotion uses the verified RC registry digest and skips
+the build.
+
+The normalized archive is hashed before testing. Trivy and Syft read those
+same bytes, and the builder checks the hash before handing the archive to the
+publisher. Normal container CI exercises the same export, smoke and scan path.
+The release and container CI require Docker API 1.49 or later for
+`docker image inspect --platform`. Platform-specific `docker image save` and
+`docker image load` require API 1.48 or later. The commands require these
+capabilities and fail without falling back to a default platform.
+
 Every release invokes the existing reusable Actions lint, Markdown lint, Ruff,
 full Python 3.12/3.14/3.15 suite, lock freshness, dependency audit, full-history secret
 scan, Hadolint and Compose checks. Their checkouts explicitly use the immutable
@@ -114,7 +139,7 @@ index descriptor selecting one supported image manifest; multiple descriptors,
 nested indexes and unsupported layer representations fail closed. The archive
 byte hash, config digest, OCI manifest digest, archive-index JSON digest and
 Syft-native manifest digest are separate identities and must not be substituted
-for one another. Docker `.Id` is not treated as the config digest.
+for one another.
 
 The fresh publisher requires both successful qualification and the independent
 authorization job's source, tag and tag-object identities. It compares these
@@ -124,9 +149,13 @@ repository script or candidate container. Fixed inline publisher code validates
 the exact inventory, bounded sizes, canonical JSON, independent identities,
 archive and SBOM hashes, SPDX subject relationships and loaded image identity
 labels before GHCR authentication. Loading and inspecting the image does not
-run or execute it. Registry postchecks read one raw image manifest, verify its
-byte digest and config digest, and reject an index. Where the archive contained
-an OCI manifest, its digest must be the registry digest.
+run or execute it. A new push uses the inspected local ID of the loaded image.
+Registry postchecks hash the raw single-image manifest, verify its config
+descriptor, and pull by digest. With a Docker target descriptor, the descriptor
+and local ID must identify the verified registry manifest. Without a target
+descriptor, the classic store's local ID must identify the validated config.
+Both paths require `linux/amd64` and the exact ordered rootfs diff IDs. If the
+handoff itself carried an OCI manifest, its digest must be the registry digest.
 
 Publication serializes participating publisher jobs package-wide and inspects
 both version and source aliases before changing either. If neither exists, it

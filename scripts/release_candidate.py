@@ -520,7 +520,13 @@ def _preflight_archive(path: Path) -> None:
             ) from exc
 
 
-def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, object]:
+def inspect_archive(
+    path: Path,
+    *,
+    allow_raw_oci: bool = False,
+    untagged_export: bool = False,
+    expected_manifest: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Validate one Docker archive and derive scanner-native image identities."""
     _preflight_archive(path)
     with ExitStack() as stack:
@@ -580,6 +586,11 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
         config_path = entry.get("Config")
         layer_paths = entry.get("Layers")
         repo_tags = entry.get("RepoTags")
+        expected_tags = (
+            "RepoTags" in entry and repo_tags in (None, [])
+            if untagged_export
+            else repo_tags == [EXPECTED_CANDIDATE_IMAGE]
+        )
         if (
             type(layer_paths) is not list
             or not layer_paths
@@ -590,13 +601,13 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
             type(config_path) is not str
             or any(type(name) is not str for name in layer_paths)
             or len(set(layer_paths)) != len(layer_paths)
-            or type(repo_tags) is not list
-            or len(repo_tags) != 1
-            or repo_tags != [EXPECTED_CANDIDATE_IMAGE]
+            or not expected_tags
         ):
             raise CandidateError("candidate archive image descriptor is ambiguous")
 
         is_oci = config_path.startswith("blobs/sha256/")
+        if expected_manifest is not None and not is_oci:
+            raise CandidateError("BuildKit archive is missing its image manifest")
         config_digest = _digest_from_path(config_path, classic_config=not is_oci)
         config_raw = member_bytes(config_path)
         if "sha256:" + hashlib.sha256(config_raw).hexdigest() != config_digest:
@@ -604,6 +615,16 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
                 "candidate archive config digest does not match its bytes"
             )
         config = _json_value(config_raw, "archive image config", dict)
+        if (
+            config.get("os"),
+            config.get("architecture"),
+            config.get("variant", ""),
+        ) != (
+            "linux",
+            "amd64",
+            "",
+        ):
+            raise CandidateError("candidate archive config must select linux/amd64")
         rootfs = config.get("rootfs")
         diff_ids = rootfs.get("diff_ids") if type(rootfs) is dict else None
         if (
@@ -643,6 +664,12 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
                 raise CandidateError(
                     "candidate archive index does not select one image manifest"
                 )
+            if expected_manifest is not None and any(
+                descriptor.get(key) != value for key, value in expected_manifest.items()
+            ):
+                raise CandidateError(
+                    "archive image descriptor does not match BuildKit metadata"
+                )
             archive_manifest_digest = _bounded_string(
                 descriptor.get("digest"), "archive manifest digest"
             )
@@ -662,6 +689,12 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
             if descriptor.get("size") != len(manifest_raw):
                 raise CandidateError("candidate archive manifest size is inconsistent")
             image_manifest = _json_value(manifest_raw, "archive image manifest", dict)
+            if expected_manifest is not None and (
+                image_manifest.get("mediaType") != expected_manifest["mediaType"]
+            ):
+                raise CandidateError(
+                    "archive image manifest media type does not match BuildKit metadata"
+                )
             layers = image_manifest.get("layers")
             image_config = image_manifest.get("config")
             if (
@@ -798,7 +831,7 @@ def inspect_archive(path: Path, *, allow_raw_oci: bool = False) -> dict[str, obj
         syft_raw = json.dumps(syft_manifest, separators=(",", ":")).encode()
         return {
             "format": "oci-single-manifest" if is_oci else "docker-single-image",
-            "reference": EXPECTED_CANDIDATE_IMAGE,
+            "reference": None if untagged_export else EXPECTED_CANDIDATE_IMAGE,
             "config_digest": config_digest,
             "layer_diff_ids": diff_ids,
             "manifest_digest": archive_manifest_digest,
