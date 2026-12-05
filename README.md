@@ -273,7 +273,8 @@ provide a readable audit identity rather than intrinsic immutability.
 
 Container CI and container publishing are deliberately separate. During normal
 development, a relevant pull request or push to `main` builds the container,
-runs the full container smoke tests, and discards the local CI image. Nothing is
+runs the container smoke tests and scanner, and transfers the normalized archive
+to a fresh runner for a disposable loopback registry publication test. Nothing is
 published to GHCR, and pushes to `main` never update registry tags.
 
 Publishing a GitHub Release with a tag such as `v1.2.3` is the explicit
@@ -321,7 +322,7 @@ OCI sha256 manifest digest
 The builder smoke-tests the immutable local image ID and exports that image
 for `linux/amd64`. Docker API 1.49 or later is required for these release and
 container CI checks. Trivy and pinned Syft read the same verified candidate
-archive. Container CI exercises qualification without publishing.
+archive.
 A display-only source-name setting keeps the public package name stable; no
 source-version override is supplied or trusted. Both independent validators accept
 only one unambiguous image. They validate the config and every ordered layer,

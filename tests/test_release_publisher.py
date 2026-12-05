@@ -12,11 +12,11 @@ import resource
 import subprocess
 import sys
 import tarfile
-import textwrap
 import zlib
 from pathlib import Path
 
 import pytest
+from publisher_registry_integration import verify_published_layers, workflow_step
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/publish-container.yml"
@@ -41,13 +41,6 @@ CONFIG_ID = "sha256:" + "c" * 64
 IMAGE_DIGEST = "d" * 64
 LAYER_DIFF_ID = "sha256:" + "a" * 64
 SECOND_LAYER_DIFF_ID = "sha256:" + "b" * 64
-
-
-def workflow_step(name: str) -> str:
-    workflow = WORKFLOW.read_text()
-    step = workflow.split(f"      - name: {name}\n", 1)[1]
-    step = re.split(r"\n(?:      - name:|  [a-z_]+:\n)", step, maxsplit=1)[0]
-    return textwrap.dedent(step.split("        run: |\n", 1)[1])
 
 
 def run_step(
@@ -2179,3 +2172,167 @@ def test_failed_rc_attestation_prevents_pulling_or_running_candidate(
         "--signer-workflow lloydsmart/aruba-cert-renewer/.github/workflows/publish-container.yml"
         in calls
     )
+
+
+RC5 = ROOT / "tests/fixtures/release-rc5"
+RC5_DIGEST = "sha256:dea9a8c759c8ac31dc7109f9baeca837261f93e641bf8e5240f383cbf64b0e89"
+
+
+def test_integration_reports_exact_rc5_raw_layers(capsys):
+    manifest = (RC5 / "registry-manifest.json").read_bytes()
+    handoff = json.loads((RC5 / "candidate-manifest.json").read_bytes())
+    verify_published_layers(manifest, RC5_DIGEST, handoff["archive"]["layer_diff_ids"])
+    assert capsys.readouterr().out == (
+        f"Initial publication manifest={RC5_DIGEST} raw_layers=12/12 "
+        "media_types=application/vnd.docker.image.rootfs.diff.tar\n"
+    )
+
+
+def test_integration_requires_raw_layer_in_published_manifest(tmp_path):
+    path = tmp_path / "gzip.tar"
+    write_oci_archive(path)
+    identity = candidate.inspect_archive(path)
+    digest = identity["manifest_digest"]
+    with tarfile.open(path) as archive:
+        manifest = archive.extractfile(
+            "blobs/sha256/" + digest.removeprefix("sha256:")
+        ).read()
+    with pytest.raises(AssertionError, match="must exercise an uncompressed tar layer"):
+        verify_published_layers(manifest, digest, identity["layer_diff_ids"])
+
+
+@pytest.mark.parametrize(
+    "media_type",
+    [
+        "application/vnd.docker.image.rootfs.diff.tar",
+        "application/vnd.oci.image.layer.v1.tar",
+    ],
+)
+def test_integration_requires_late_raw_layer_to_match_its_position(media_type):
+    manifest = json.loads((RC5 / "registry-manifest.json").read_bytes())
+    handoff = json.loads((RC5 / "candidate-manifest.json").read_bytes())
+    diff_ids = handoff["archive"]["layer_diff_ids"]
+    manifest["layers"][-1].update(mediaType=media_type, digest=diff_ids[0])
+    raw = json.dumps(manifest).encode()
+    with pytest.raises(AssertionError, match="raw layer 11 diff ID"):
+        verify_published_layers(
+            raw, "sha256:" + hashlib.sha256(raw).hexdigest(), diff_ids
+        )
+
+
+def run_rc5_recovery(tmp_path: Path, raw: str, store: str = "containerd"):
+    handoff = json.loads((RC5 / "candidate-manifest.json").read_bytes())
+    digest = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+    version = f"{handoff['image_name']}:{handoff['release_tag']}"
+    env, state_path, _, output = registry_environment(tmp_path, {version: digest})
+    env.update(
+        DOCKER_STORE=store,
+        COMMIT_SHA=handoff["source_sha"],
+        RELEASE_TAG=handoff["release_tag"],
+        TESTED_CONFIG_DIGEST=handoff["archive"]["config_digest"],
+        CANDIDATE_LAYER_DIFF_IDS=json.dumps(handoff["archive"]["layer_diff_ids"]),
+    )
+    state = json.loads(state_path.read_text())
+    state["raw_overrides"] = {digest: raw}
+    state_path.write_text(json.dumps(state))
+    result = run_step("Promote immutable release aliases", env, tmp_path)
+    return result, json.loads(state_path.read_text())["aliases"], output
+
+
+@pytest.mark.parametrize("store", ["containerd", "legacy"])
+def test_exact_rc5_registry_manifest_recovers_version_only_publication(tmp_path, store):
+    raw = (RC5 / "registry-manifest.json").read_bytes()
+    assert "sha256:" + hashlib.sha256(raw).hexdigest() == RC5_DIGEST
+    handoff = json.loads((RC5 / "candidate-manifest.json").read_bytes())
+    layers = json.loads(raw)["layers"]
+    assert len(layers) == 12
+    assert {layer["mediaType"] for layer in layers} == {
+        "application/vnd.docker.image.rootfs.diff.tar"
+    }
+    assert [layer["digest"] for layer in layers] == handoff["archive"]["layer_diff_ids"]
+    result, aliases, output = run_rc5_recovery(tmp_path, raw.decode(), store)
+    assert result.returncode == 0, result.stderr
+    assert aliases == {
+        f"{handoff['image_name']}:{handoff['release_tag']}": RC5_DIGEST,
+        f"{handoff['image_name']}:sha-{handoff['source_sha']}": RC5_DIGEST,
+    }
+    assert (
+        output.read_text()
+        == f"digest={RC5_DIGEST}\nversion_origin=reused\nsource_origin=published\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "media_type",
+    [
+        "application/vnd.oci.image.layer.v1.tar",
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+        "application/vnd.docker.image.rootfs.diff.tar.gzip",
+    ],
+)
+def test_mixed_supported_registry_layer_representations(tmp_path, media_type):
+    manifest = json.loads((RC5 / "registry-manifest.json").read_bytes())
+    layer = manifest["layers"][0]
+    layer["mediaType"] = media_type
+    if media_type.endswith("gzip"):
+        layer["digest"] = "sha256:" + "f" * 64
+    result, _, _ = run_rc5_recovery(tmp_path, json.dumps(manifest))
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "digest",
+        "order",
+        "foreign",
+        "nondistributable",
+        "zstd",
+        "urls",
+        "data",
+        "zero",
+        "negative",
+        "boolean",
+        "oversized",
+        "oversized-total",
+        "duplicate",
+    ],
+)
+def test_invalid_registry_layers_block_pull_and_alias_copy(tmp_path, damage):
+    manifest = json.loads((RC5 / "registry-manifest.json").read_bytes())
+    layers = manifest["layers"]
+    if damage == "order":
+        layers[0], layers[1] = layers[1], layers[0]
+    elif damage == "duplicate":
+        layers[1].update(
+            mediaType="application/vnd.oci.image.layer.v1.tar+gzip",
+            digest=layers[0]["digest"],
+        )
+    else:
+        field, value = {
+            "digest": ("digest", "sha256:" + "f" * 64),
+            "foreign": (
+                "mediaType",
+                "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+            ),
+            "nondistributable": (
+                "mediaType",
+                "application/vnd.oci.image.layer.nondistributable.v1.tar",
+            ),
+            "zstd": ("mediaType", "application/vnd.oci.image.layer.v1.tar+zstd"),
+            "urls": ("urls", ["https://example.invalid/layer"]),
+            "data": ("data", "YQ=="),
+            "zero": ("size", 0),
+            "negative": ("size", -1),
+            "boolean": ("size", True),
+            "oversized": ("size", 1024**3 + 1),
+            "oversized-total": ("size", 1024**3),
+        }[damage]
+        layers[0][field] = value
+    result, aliases, output = run_rc5_recovery(tmp_path, json.dumps(manifest))
+    assert result.returncode != 0
+    assert b"Registry manifest identity is invalid" in result.stderr
+    assert len(aliases) == 1 and not output.exists()
+    trace = (tmp_path / "docker-trace").read_text()
+    assert "pull --platform" not in trace
+    assert "imagetools create" not in trace

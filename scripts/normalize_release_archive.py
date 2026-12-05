@@ -3,11 +3,10 @@
 
 Docker 29 can save OCI metadata with uncompressed layer blobs. The caller must
 export one explicit platform, since an unrestricted save can contain a nested
-index with build attestations. The archive's manifest is an export representation,
-not the registry's compressed image manifest. Keep those identities separate:
-validate every source byte, preserve the exact tested config and ordered
-uncompressed layer identities, and emit the classic Docker archive already
-understood independently by the publisher and Syft.
+index with build attestations. The export and registry manifests can differ.
+Validate every source byte, preserve the exact tested config and ordered
+uncompressed layer identities, and emit the classic Docker archive understood
+independently by the publisher and Syft.
 """
 
 from __future__ import annotations

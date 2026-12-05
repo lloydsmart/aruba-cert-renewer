@@ -31,6 +31,8 @@ on:
       - 'tests/test_scan_container.py'
       - '.security/container-exceptions.json'
       - 'tests/container-smoke.sh'
+      - 'tests/publisher_registry_integration.py'
+      - '.github/workflows/publish-container.yml'
       - '.github/workflows/test-container.yml'
 
   pull_request:
@@ -52,6 +54,8 @@ on:
       - 'tests/test_scan_container.py'
       - '.security/container-exceptions.json'
       - 'tests/container-smoke.sh'
+      - 'tests/publisher_registry_integration.py'
+      - '.github/workflows/publish-container.yml'
       - '.github/workflows/test-container.yml'
 
 permissions:
@@ -62,7 +66,11 @@ jobs:
     name: Container smoke tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      archive_id: ${{ steps.upload.outputs.artifact-id }}
     env:
+      ARUBA_CERT_RENEWER_ICON_REF: ${{ github.sha }}
       TEST_IMAGE: aruba-cert-renewer:release-candidate
       DOCKER_DEFAULT_PLATFORM: linux/amd64
 
@@ -90,7 +98,8 @@ jobs:
           set -euo pipefail
           build_metadata="$RUNNER_TEMP/release-build.json"
           build_archive="$RUNNER_TEMP/release-build.tar"
-          docker build --platform linux/amd64 --tag "$TEST_IMAGE" --metadata-file "$build_metadata" \
+          docker build --platform linux/amd64 --build-arg "UNRAID_ICON_REF=$ARUBA_CERT_RENEWER_ICON_REF" \
+            --tag "$TEST_IMAGE" --metadata-file "$build_metadata" \
             --output "type=docker,dest=$build_archive" .
           python3 scripts/normalize_release_archive.py \
             --build-metadata "$build_metadata" "$build_archive" "$RUNNER_TEMP/qualification.tar" >>"$GITHUB_ENV"
@@ -105,9 +114,58 @@ jobs:
           ./scripts/scan-container.sh "$QUALIFICATION_IMAGE_ID" "$CONTAINER_UPSTREAM" \
             "$RUNNER_TEMP/qualification.tar" "$QUALIFICATION_ARCHIVE_SHA256"
 
+      - name: Prepare the scanned archive for the publisher integration test
+        id: archive
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$QUALIFICATION_ARCHIVE_SHA256" "$RUNNER_TEMP/qualification.tar" | sha256sum --check
+          mv "$RUNNER_TEMP/qualification.tar" "$RUNNER_TEMP/release-candidate.tar"
+          printf 'sha256=%s\n' "$QUALIFICATION_ARCHIVE_SHA256" >>"$GITHUB_OUTPUT"
+
+      - name: Upload container CI archive
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-ci-archive-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publisher:
+    name: Verify publisher against a disposable registry
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout publisher test and workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the scanned archive to a fresh Docker host
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.test.outputs.archive_id }}
+          path: ${{ runner.temp }}/release-candidate
+          digest-mismatch: error
+
+      - name: Exercise release alias publication, recovery and stable promotion on loopback
+        env:
+          ARCHIVE_SHA256: ${{ needs.test.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          registry=$(docker run -d --rm --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1::5000 registry:3@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469)
+          trap 'docker stop "$registry" >/dev/null' EXIT
+          address=$(docker port "$registry" 5000/tcp)
+          curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 \
+            --max-time 3 "http://$address/v2/" >/dev/null
+          python3 -I tests/publisher_registry_integration.py "${address##*:}" "$RUNNER_TEMP" "$ARCHIVE_SHA256" "$GITHUB_SHA"
+
   ci_result:
     name: Workflow result
-    needs: [test]
+    needs: [test, publisher]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -118,7 +176,7 @@ jobs:
       - name: Confirm all internal checks succeeded
         id: check
         env:
-          PASSED: ${{ needs.test.result == 'success' }}
+          PASSED: ${{ needs.test.result == 'success' && needs.publisher.result == 'success' }}
         run: |
           test "$PASSED" = 'true'
           printf 'passed=true\n' >>"$GITHUB_OUTPUT"

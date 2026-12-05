@@ -63,7 +63,7 @@ signing the stable annotation records the operator's promotion decision.
 ### Archive representation
 
 Docker exports may contain an OCI manifest with uncompressed layers, whose
-manifest digest differs from the compressed registry representation. Before
+manifest digest can differ from the registry representation. Before
 SBOM generation, the builder validates the export's bounded inventory, config,
 layer descriptors, blob hashes and ordered uncompressed layer hashes. It then
 normalizes that export to a classic single-image Docker archive while preserving
@@ -151,9 +151,13 @@ archive and SBOM hashes, SPDX subject relationships and loaded image identity
 labels before GHCR authentication. Loading and inspecting the image does not
 run or execute it. A new push uses the inspected local ID of the loaded image.
 Registry postchecks hash the raw single-image manifest, verify its config
-descriptor, and pull by digest. With a Docker target descriptor, the descriptor
-and local ID must identify the verified registry manifest. Without a target
-descriptor, the classic store's local ID must identify the validated config.
+descriptor, and pull by digest. Docker and OCI layers may be gzip-compressed
+or uncompressed tar, including a mix in one manifest. Each uncompressed blob
+digest must equal the candidate diff ID at that position. All descriptors share
+the existing per-layer and aggregate size bounds. Descriptor digests must be
+unique. With a Docker target descriptor, the descriptor and local ID must
+identify the verified registry manifest. Without a target descriptor, the
+classic store's local ID must identify the validated config.
 Both paths require `linux/amd64` and the exact ordered rootfs diff IDs. If the
 handoff itself carried an OCI manifest, its digest must be the registry digest.
 
@@ -166,6 +170,16 @@ the same tested digest, it preserves them without a fresh push. Different
 digests, a different config digest, or an ambiguous registry response fail closed
 without repointing an existing immutable alias. A partial success is preserved
 for a later full workflow rerun; there is no destructive rollback.
+
+Docker can reuse compressed blobs already in the publisher's local store or
+push raw layers loaded from the normalized archive. The final representation
+is established by the registry response to the first push. When an alias
+already exists, the publisher can verify its exact representation before
+copying it. Container CI transfers the scanned archive to a fresh hosted
+runner and exercises the production load, push, digest-pinned pull, immutable
+alias recovery and exact-digest promotion steps against a disposable loopback
+registry. This job has read-only repository permissions and performs no login
+or attestation upload.
 
 Only an exact reference-specific `not found` or `manifest unknown` diagnostic is
 treated as an absent alias. Credential-helper, authentication, authorization,

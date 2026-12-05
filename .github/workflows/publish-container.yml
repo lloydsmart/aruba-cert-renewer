@@ -1529,24 +1529,34 @@ jobs:
               layers = value.get("layers")
               if type(layers) is not list or len(layers) != len(expected_diff_ids):
                   raise ValueError("manifest has no bounded single-image layer list")
-              compressed_total = 0
-              compressed_digests = set()
+              raw_types = {
+                  "application/vnd.oci.image.layer.v1.tar",
+                  "application/vnd.docker.image.rootfs.diff.tar",
+              }
+              supported_types = raw_types | {
+                  "application/vnd.oci.image.layer.v1.tar+gzip",
+                  "application/vnd.docker.image.rootfs.diff.tar.gzip",
+              }
+              stored_total = 0
+              stored_digests = set()
               for position, layer in enumerate(layers):
                   if (type(layer) is not dict or
-                          layer.get("mediaType") not in {
-                              "application/vnd.oci.image.layer.v1.tar+gzip",
-                              "application/vnd.docker.image.rootfs.diff.tar.gzip",
-                          } or type(layer.get("digest")) is not str or
+                          type(layer.get("mediaType")) is not str or
+                          layer["mediaType"] not in supported_types or
+                          "urls" in layer or "data" in layer or
+                          type(layer.get("digest")) is not str or
                           re.fullmatch(r"sha256:[0-9a-f]{64}", layer["digest"]) is None or
                           type(layer.get("size")) is not int or
                           layer["size"] <= 0 or layer["size"] > 1024 * 1024 * 1024):
                       raise ValueError(f"layer descriptor {position} is invalid")
-                  if layer["digest"] in compressed_digests:
-                      raise ValueError("layer descriptors repeat a compressed digest")
-                  compressed_digests.add(layer["digest"])
-                  compressed_total += layer["size"]
-                  if compressed_total > 1024 * 1024 * 1024:
-                      raise ValueError("compressed layers exceed their total bound")
+                  if layer["mediaType"] in raw_types and layer["digest"] != expected_diff_ids[position]:
+                      raise ValueError(f"uncompressed layer {position} does not match its candidate diff ID")
+                  if layer["digest"] in stored_digests:
+                      raise ValueError("layer descriptors repeat a digest")
+                  stored_digests.add(layer["digest"])
+                  stored_total += layer["size"]
+                  if stored_total > 1024 * 1024 * 1024:
+                      raise ValueError("registry layers exceed their total bound")
           except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
               print(f"Registry manifest identity is invalid: {error}", file=sys.stderr)
               raise SystemExit(1)
