@@ -255,12 +255,15 @@ are rejected. Classic single-image Docker archives are supported without
 claiming an unavailable archive manifest or index digest. The publisher then
 loads the archive and verifies its platform, ordered rootfs and source, license
 and immutable-icon labels before registry authentication. The registry check
-verifies the raw manifest hash and config descriptor, then inspects the pull
-by digest. Docker's target descriptor, when present, must identify that
-registry manifest. A classic store instead identifies the config by its local
-image ID. Both paths verify the platform and ordered rootfs. This binding assumes the pinned scanner honestly
-reports the inventory it observed; it does not prove an intentionally dishonest
-scanner produced an accurate package list.
+verifies the raw manifest hash and config descriptor. It accepts only bounded
+Docker or OCI tar and tar+gzip layers. Each raw tar digest must match its
+position in the independently verified candidate diff IDs. Both representations
+require a digest-pinned pull and inspection. Docker's target descriptor, when
+present, must identify that registry manifest. A classic store identifies the
+config by its local image ID. Both paths verify the platform and ordered rootfs.
+This binding assumes the pinned scanner honestly reports the inventory it
+observed; it does not prove an intentionally dishonest scanner produced an
+accurate package list.
 
 Both archive validators preflight the complete tar stream before Python's tar
 parser sees it. They bound expanded archive bytes, ordinary members, extension

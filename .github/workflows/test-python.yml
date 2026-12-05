@@ -18,6 +18,8 @@ on:
       - 'requirements*.in'
       - 'requirements*.txt'
       - 'scripts/compile-requirements.sh'
+      - 'tests/fixtures/release-rc5/**'
+      - '.github/workflows/publish-container.yml'
       - '.github/workflows/test-python.yml'
 
   pull_request:
@@ -29,6 +31,8 @@ on:
       - 'requirements*.in'
       - 'requirements*.txt'
       - 'scripts/compile-requirements.sh'
+      - 'tests/fixtures/release-rc5/**'
+      - '.github/workflows/publish-container.yml'
       - '.github/workflows/test-python.yml'
 
 permissions:
