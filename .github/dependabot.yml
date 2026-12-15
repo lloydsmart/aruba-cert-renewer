@@ -24,3 +24,9 @@ updates:
       interval: weekly
     labels: [dependencies]
     open-pull-requests-limit: 10
+    # Upgrade Python runtime families through explicitly reviewed changes.
+    ignore:
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
