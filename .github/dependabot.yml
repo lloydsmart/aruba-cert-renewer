@@ -7,6 +7,8 @@ updates:
       interval: weekly
     labels: [dependencies, python]
     open-pull-requests-limit: 10
+    allow:
+      - dependency-type: all
     groups:
       routine:
         update-types: [minor, patch]
