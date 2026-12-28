@@ -1,4 +1,4 @@
-"""Paramiko 5.0.0 pre-authentication text boundary tests."""
+"""Paramiko 5.1.0 transport and authentication boundary tests."""
 
 import hashlib
 import inspect
@@ -78,7 +78,7 @@ def packetizer(data=b"", **kwargs):
 
 def test_dependency_contract_and_chain():
     assert_paramiko_contract()
-    assert paramiko.__version__ == "5.0.0"
+    assert paramiko.__version__ == "5.1.0"
     assert netmiko.__version__ == "4.8.0"
     assert issubclass(BoundedPacketizer, Packetizer)
     assert issubclass(BoundedArubaConnection, netmiko.hp.hp_procurve.HPProcurveSSH)
@@ -96,7 +96,13 @@ def test_dependency_contract_and_chain():
 
 @pytest.mark.parametrize(
     ("package", "unsupported"),
-    [("paramiko", "4.0.0"), ("paramiko", "5.0.1"), ("netmiko", "4.9.0")],
+    [
+        ("paramiko", "4.0.0"),
+        ("paramiko", "5.0.0"),
+        ("paramiko", "5.0.1"),
+        ("paramiko", "5.1.1"),
+        ("netmiko", "4.9.0"),
+    ],
 )
 def test_dependency_drift_fails_before_network(monkeypatch, package, unsupported):
     real_version = bounded_paramiko.version
@@ -669,7 +675,13 @@ class SyntheticServer(paramiko.ServerInterface):
 
 
 def start_server(
-    key, prelude=b"", auth="password", *, authorized_key=None, sha256_only=False
+    key,
+    prelude=b"",
+    auth="password",
+    *,
+    authorized_key=None,
+    sha256_only=False,
+    kex=None,
 ):
     client_sock, server_sock = socket.socketpair()
     observed = []
@@ -687,6 +699,8 @@ def start_server(
                 if sha256_only
                 else None,
             )
+            if kex is not None:
+                transport.get_security_options().kex = kex
             transport.add_server_key(key)
             transport.start_server(
                 server=SyntheticServer(observed, auth, authorized_key)
@@ -707,9 +721,14 @@ def start_server(
     return client_sock, thread, observed, done
 
 
-@pytest.mark.parametrize("auth", ["password", "none"])
+@pytest.mark.parametrize(
+    ("auth", "kex"),
+    [("password", None), ("none", None), ("password", ("ecdh-sha2-nistp256",))],
+)
 @pytest.mark.parametrize("trust", ["expected", "wrong", "unknown"])
-def test_real_transport_host_key_and_shell_path(tmp_path, monkeypatch, trust, auth):
+def test_real_transport_host_key_and_shell_path(
+    tmp_path, monkeypatch, trust, auth, kex
+):
     from netmiko.hp.hp_procurve import HPProcurveSSH
 
     key = paramiko.RSAKey.generate(2048)
@@ -722,7 +741,9 @@ def test_real_transport_host_key_and_shell_path(tmp_path, monkeypatch, trust, au
         )
     else:
         known_hosts.write_text("")
-    client_sock, thread, observed, done = start_server(key, b"information\r\n", auth)
+    client_sock, thread, observed, done = start_server(
+        key, b"information\r\n", auth, kex=kex
+    )
     monkeypatch.setattr(HPProcurveSSH, "session_preparation", lambda self: None)
     from aruba_cert_renewer import SSH_DISABLED_ALGORITHMS
 
@@ -876,6 +897,14 @@ def test_removed_gss_arguments_fail_before_socket_use(keyword):
         BoundedSSHClient().connect("switch.example", sock=sock, **{keyword: True})
     assert not sock.requests
     assert not sock.sends
+
+
+def test_default_rsa_signature_uses_sha512():
+    key = paramiko.RSAKey.generate(2048)
+    payload = b"synthetic SSH signature test"
+    signature = key.sign_ssh_data(payload).asbytes()
+    assert paramiko.Message(signature).get_text() == "rsa-sha2-512"
+    assert key.verify_ssh_sig(payload, paramiko.Message(signature))
 
 
 def test_rsa_sha1_signatures_are_rejected():

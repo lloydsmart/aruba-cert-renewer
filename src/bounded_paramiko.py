@@ -17,10 +17,10 @@ MAX_SSH_BANNER_LINE_BYTES = 255
 MAX_SSH_PRE_IDENTIFICATION_LINES = 99
 MAX_SSH_PREAUTH_TEXT_BYTES = 25_500
 MAX_SSH_PACKET_LENGTH = 256 * 1024  # SSH uint32 packet_length field, excluding MAC
-_TEXT_READ_CHUNK_BYTES = 128  # Paramiko 5.0.0 Packetizer._read_timeout()
+_TEXT_READ_CHUNK_BYTES = 128  # Paramiko 5.1.0 Packetizer._read_timeout()
 _ERROR = "SSH banner resource limit exceeded"
 _BINARY_ERROR = "SSH binary packet resource limit exceeded"
-# Exact Paramiko 5.0.0 read_message() reviewed for its three body-read formulas.
+# Exact Paramiko 5.1.0 read_message() reviewed for its three body-read formulas.
 _READ_MESSAGE_SHA256 = (
     "d5d2c6765cab09ef3037d96dfce77bb42698a829605ea3e18ec7cfdb84b31b33"
 )
@@ -41,7 +41,7 @@ class SSHBinaryPacketLimitError(ValueError):
 def assert_paramiko_contract():
     """Reject dependency drift before a socket is opened."""
     message = "SSH transport changed; review the bounded Paramiko transport before use"
-    if version("paramiko") != "5.0.0" or version("netmiko") != "4.8.0":
+    if version("paramiko") != "5.1.0" or version("netmiko") != "4.8.0":
         raise RuntimeError(message)
     try:
         connect = inspect.getsource(SSHClient.connect)
