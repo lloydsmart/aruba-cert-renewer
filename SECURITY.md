@@ -191,7 +191,7 @@ not an RFC or Aruba vendor maximum. Read-only production measurements found
 zero preceding lines and a 24-byte identification line, 24 textual bytes total,
 on each of two switches. No Netmiko session log is configured.
 
-For pinned Paramiko 5.0.0, every inbound SSH transport packet declaring a
+For pinned Paramiko 5.1.0, every inbound SSH transport packet declaring a
 `packet_length` field greater than 262,144 is rejected before a body recv or
 allocation proportional to that declaration. The field excludes its own four
 bytes and the MAC; bounded MAC or AEAD tag overhead is permitted. This 256 KiB
@@ -403,16 +403,18 @@ covered RSA/SHA-1 signing and verification in Paramiko 4.0.0. It was a genuine
 finding, not a false positive, and has been removed following the upgrade to
 Paramiko 5.0.0. All four dependency locks are audited without advisory ignores.
 
-The runtime lock now selects Paramiko 5.0.0, which removes that affected
-behaviour. Netmiko 4.8.0's normal dependency requirement is
-`paramiko>=3.5.1`; its optional `par4` extra adds the upper bound below 5,
-and this project does not request that extra. The bounded transport is reviewed
-for exactly Paramiko 5.0.0 and Netmiko 4.8.0. It uses Paramiko 5's transport
-factory signature without the removed GSSAPI arguments and preserves strict
-host-key checks, disabled algorithms, and all existing resource ceilings.
-The three fingerprinted packet-reader methods are unchanged from the reviewed
-Paramiko 4.0.0 implementations; their fingerprints are retained. Dependency or
-parser drift still fails closed before a connection is opened.
+The bounded transport accepts exactly Paramiko 5.1.0 and Netmiko 4.8.0.
+Netmiko requires `paramiko>=3.5.1` by default. This project does not request
+the optional `par4` extra that limits Paramiko to versions below 5.
+The 5.1.0 review confirmed that `Packetizer.read_message`, `read_all` and
+`set_inbound_cipher` are unchanged from 5.0.0. All three source fingerprints,
+strict host-key checks, disabled algorithms and resource limits remain in force.
+Dependency or parser drift still fails closed before a connection is opened.
+
+Paramiko 5.1.0 prefers hybrid `mlkem768x25519-sha256` key exchange when
+available. The synthetic transport tests also exercise a server offering only
+`ecdh-sha2-nistp256` with expected, changed and unknown host keys. Unspecified
+RSA signing now defaults to RSA/SHA-512. SSH RSA/SHA-1 remains prohibited.
 
 Synthetic SSH tests cover password and no-auth connections, RSA-SHA2 host-key
 signatures, rejection of unknown or changed host keys before authentication,
