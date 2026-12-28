@@ -1,0 +1,8 @@
+# Dependabot reads this table when reconstructing pip-compile options.
+# Match the explicit --strip-extras in scripts/compile-requirements.sh.
+[pip-tools]
+strip-extras = true
+
+# pip-tools itself reads the nested table for direct pip-compile runs.
+[tool.pip-tools]
+strip-extras = true
