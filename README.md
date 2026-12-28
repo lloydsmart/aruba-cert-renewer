@@ -99,9 +99,11 @@ supported; only their legacy SHA-1 signature algorithm is prohibited. DSA and
 Aruba-specific X.509 SSH algorithms are not required or enabled by the
 application.
 
-The reviewed SSH dependency pair is Paramiko 5.0.0 with Netmiko 4.8.0.
-Paramiko 5 removes GSSAPI and RSA/SHA-1 support; the application does not enable
-a legacy fallback. For RSA user authentication, Paramiko selects RSA/SHA-512
+The reviewed SSH dependency pair is Paramiko 5.1.0 with Netmiko 4.8.0.
+Paramiko 5.1 can negotiate hybrid key exchange when both peers support it.
+Switches offering only ECDH-SHA2 for key exchange remain supported.
+GSSAPI and RSA/SHA-1 signatures remain disabled.
+For RSA user authentication, Paramiko selects RSA/SHA-512
 when the switch omits `server-sig-algs`. It can also negotiate RSA/SHA-256 when
 advertised. Local synthetic SSH tests exercise these connections with strict
 host-key verification. Live verification on the supported Aruba firmware remains
